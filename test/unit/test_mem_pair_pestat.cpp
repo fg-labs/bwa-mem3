@@ -70,7 +70,7 @@ struct Cohort {
         for (size_t i = 0; i < v.size(); ++i) {
             v[i].n = v[i].m = store[i].size();
             v[i].a = store[i].empty() ? NULL : store[i].data();
-            v[i].capped_w = 0;
+            v[i].capped = NULL;
         }
         return v.data();
     }

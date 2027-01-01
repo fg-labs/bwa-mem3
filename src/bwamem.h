@@ -231,7 +231,7 @@ typedef struct mem_opt_t {
     int mate_concordant_window;  // --extend-mate-concordant: when max_extend_chains caps a PE read, also retain chains concordant with a mate chain within this many bp. 0 = off; -1 = auto (use the estimated proper-pair insert high bound); >0 = fixed window. Recovers the true pair's low-weight chain (mainly --meth). NOT byte-identical.
     int est_insert_high;         // runtime state (NOT a user option): upper proper-pair insert bound (pes[FR].high) estimated from data during the run, or from -I; 0 = not yet estimated. Read by the mate-concordant cap when mate_concordant_window == -1 (auto).
     float extend_tie_frac;       // --extend-tie-frac: extend a chain (ranked at/after extend_tie_floor) only if its weight >= this fraction of the best chain's weight. Complements max_extend_chains (the count cap) and also gates on its own when that cap is off. 0 = off (byte-identical); clamped to [0,1]. Trims non-competitive tail chains from banded-SW. NOT byte-identical when > 0.
-    int extend_csub;             // --extend-csub: when the cap/gate drops chains, seed the primary region's competitor score (calibrated dropped-chain estimate, clamped < primary score) so MAPQ is not inflated by the pruning. 0 = off (byte-identical). Opt-in.
+    int extend_csub;             // --extend-csub: when the cap/gate drops chains, seed each primary region's competitor score (calibrated estimate from the heaviest dropped chain not shown, by extending it, to align to another part of the read, clamped < primary score) so MAPQ is not inflated by the pruning. 0 = off (byte-identical). Opt-in.
     int extend_tie_floor;        // --extend-tie-floor: always extend at least this many top-ranked chains regardless of extend_tie_frac. 0 = no unconditional floor (the fraction gate governs from rank 0 up; the best chain always survives). Only meaningful when extend_tie_frac > 0.
     seed_order_t seed_emit_order;  // --seed-order; SEED_ORDER_OFF = byte-identical
     int min_chain_weight;
@@ -489,7 +489,19 @@ typedef struct {
 static_assert(sizeof(((mem_chain_t *) 0)->link) <= sizeof(mem_seed_t *),
               "mem_chain_t::link must fit in the seeds pointer it shares storage with");
 
-typedef struct { size_t n, m, cc; mem_chain_t *a; int capped_w; } mem_chain_v;
+/* --extend-csub: one chain the cap/gate dropped before extension: its weight, the query span
+ * [qb, qe) and reference span [rb, re) of its seeds (in the chain's own coordinates), and its
+ * meth_hypothesis. mem_capped_list may widen [qb, qe). */
+typedef struct { int32_t w, qb, qe, meth_hypothesis; int64_t rb, re; } mem_dropped_t;
+typedef struct { size_t n, m; mem_dropped_t *a; } mem_dropped_v;
+
+/* What the SAM stage needs of a dropped chain: its weight and the query span its alignment
+ * would have, or qe == 0 when that was not measured. A read's list (mem_capped_list) is a
+ * malloc'd array ended by an entry with w == 0; NULL when nothing was dropped or the feature
+ * is off. */
+typedef struct { int32_t w, qb, qe; } mem_capped_t;
+
+typedef struct { size_t n, m, cc; mem_chain_t *a; mem_dropped_v dropped; } mem_chain_v;
 
 /* Width of mem_alnreg_t::alt_bw: the largest band floor a lifted region can
  * carry is (1 << MEM_ALT_BW_BITS) - 2 (MEM_ALT_BW_MAX), so a hit whose ALT
@@ -614,23 +626,42 @@ static inline int mem_alnreg_score_lt(const mem_alnreg_t *a, const mem_alnreg_t 
     return a->score > b->score || (a->score == b->score && (a->rb < b->rb || (a->rb == b->rb && a->qb < b->qb)));
 }
 
-/* Whether two regions overlap significantly on the query: their query intervals
- * share at least mask_level of the shorter one. Shared by primary marking
+/* Whether the query intervals [qb1, qe1) and [qb2, qe2) overlap significantly:
+ * they share at least mask_level of the shorter one. */
+static inline bool mem_qspan_overlap(int qb1, int qe1, int qb2, int qe2, float mask_level)
+{
+    const int b_max = qb1 > qb2 ? qb1 : qb2;
+    const int e_min = qe1 < qe2 ? qe1 : qe2;
+    if (e_min <= b_max) return false;
+    const int l1 = qe1 - qb1, l2 = qe2 - qb2;
+    const int min_l = l1 < l2 ? l1 : l2;
+    return e_min - b_max >= min_l * mask_level;
+}
+
+/* mem_qspan_overlap of two regions. Shared by primary marking
  * (mem_mark_primary_se_core), the ALT drop's OA sub (mem_alt_drop_unlifted) and
  * the seed prune's ALT realign trigger (mem_meth_alt_live), so the trigger keeps
  * the rule primary marking uses. (cal_sub in bwamem_pair.cpp and the chain
  * filters still spell the same test out on their own operands.) */
 static inline bool mem_alnreg_qoverlap(const mem_alnreg_t *a, const mem_alnreg_t *b, float mask_level)
 {
-    const int b_max = a->qb > b->qb ? a->qb : b->qb;
-    const int e_min = a->qe < b->qe ? a->qe : b->qe;
-    if (e_min <= b_max) return false;
-    const int la = a->qe - a->qb, lb = b->qe - b->qb;
-    const int min_l = la < lb ? la : lb;
-    return e_min - b_max >= min_l * mask_level;
+    return mem_qspan_overlap(a->qb, a->qe, b->qb, b->qe, mask_level);
 }
 
-typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
+/* One read's regions, and the chains the cap/gate dropped before extension, which --extend-csub
+ * charges to them at the SAM stage (mem_seed_capped_sub). Owns both (malloc'd; mem_alnreg_v_free),
+ * except in the --meth-mapq shadow copies, which own neither: a is a scratch vector's buffer and
+ * capped is borrowed from the read they shadow. */
+typedef struct { size_t n, m; mem_alnreg_t *a; mem_capped_t *capped; } mem_alnreg_v;
+
+static inline void mem_alnreg_v_free(mem_alnreg_v *v)
+{
+    free(v->a);
+    free(v->capped);
+    v->n = v->m = 0;
+    v->a = NULL;
+    v->capped = NULL;
+}
 
 /* Lazy rescue score2. A mate-rescue region whose banded pass 0 left score2 pending
  * (RB_SCORE2_PENDING) stores csub = MEM_CSUB_PENDING(regid): <= -2, which no computed csub is
@@ -685,11 +716,6 @@ static inline int mem_max_sub(const mem_alnreg_t *a)
 #ifdef __cplusplus
 static_assert(sizeof(mem_alnreg_v) == 32, "mem_alnreg_v is per-read in every mode; keep it 32 bytes");
 #endif
-/* capped_w: max WEIGHT among chains the cap/gate dropped before extension, carried
- * to worker_sam so --extend-csub can seed the primary region's competitor score
- * (a calibrated estimate, clamped below the primary's own score) and keep MAPQ from
- * inflating when a real competitor was pruned. 0 = nothing dropped / feature off. */
-
 typedef struct {
     int low, high;   // lower and upper bounds within which a read pair is considered to be properly paired
     int failed;      // non-zero if the orientation is not supported by sufficient data
@@ -1268,11 +1294,34 @@ static inline int mem_overlap_redundant(const mem_opt_t *opt, int64_t ovl, int64
  * @param index_id  the read's input-position id
  * @return the tie-break seed to pass to mem_mark_primary_se / mem_sam_pe_batch_* */
 uint64_t mem_tie_break_id(const mem_opt_t *opt, const char *name, uint64_t index_id);
-void mem_seed_capped_sub(mem_alnreg_v *a, int match_a);  /* --extend-csub: seed primary sub from dropped chains */
-/* Exposed for unit tests (test/unit/test_chain_cap.cpp). */
+/* An owned copy of a dropped-chain list (NULL for NULL). */
+mem_capped_t *mem_capped_copy(const mem_capped_t *capped);
+/* The heaviest dropped chain that counts against an alignment of [qb, qe): one whose span overlaps
+ * it by mask_level, the rule primary marking uses, or one that was not measured. 0 when none does. */
+int  mem_capped_weight(const mem_capped_t *capped, int qb, int qe, float mask_level);
+void mem_seed_capped_sub(mem_alnreg_v *a, int match_a, float mask_level);  /* --extend-csub: seed primary sub from dropped chains */
+/* Exposed for unit tests (test/unit/test_chain_cap.cpp, test/unit/test_dropped_spans.cpp). */
 int  mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int tie_floor,
-                          int *capped_w_out);   /* --max-extend-chains count cap + --extend-tie-frac gate */
-int  mem_capped_pair_subo(const mem_alnreg_v a[2], const int z[2], int o);  /* --extend-csub PE competitor floor */
+                          mem_dropped_v *dropped);   /* --max-extend-chains count cap + --extend-tie-frac gate */
+int  mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n, const mem_chain_t *mate, int mate_n,
+                               const bntseq_t *bns, int64_t win, float tie_frac, int tie_floor,
+                               mem_dropped_v *dropped);   /* the same, keeping mate-concordant chains */
+/* The list the SAM stage reads, from the chains dropped for a read (malloc'd, NULL when none was;
+ * the chains are used up). An alignment is spared a dropped chain only when an extension showed that
+ * the chain aligns to another part of the read. Its seeds do not show that: they can all lie in the
+ * part of the read an alignment clips although the chain would align across it, as when the read's
+ * true locus has mismatches there. So this extends the heaviest chains, in order, while that could
+ * change a MAPQ, and lists each with its span. The next heaviest is listed without one and counts
+ * against every alignment, mate rescue's included, which makes the lighter ones irrelevant. regs:
+ * the read's regions, before any --alt-project lift; query and bns/pac: what extension used, the
+ * original read and reference under --meth. At most MEM_DROPPED_EXTEND_MAX chains are extended,
+ * which bounds the cost on a read that is part repeat and drops hundreds, and none that ties with the
+ * first chain past that limit. An extension stays within -w of the chain's diagonal: an alignment
+ * whose gaps add up to a larger shift is measured only up to there. */
+#define MEM_DROPPED_EXTEND_MAX 20
+mem_capped_t *mem_capped_list(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                              const uint8_t *query, const mem_alnreg_v *regs, mem_dropped_v *dropped);
+int  mem_capped_pair_subo(const mem_alnreg_v a[2], const int z[2], int o, float mask_level);  /* --extend-csub PE competitor floor */
 /* The 8-bit banded-SW routing gate: whether a pair may take getScores8. Exposed for
  * test/bandedswa_negative_h0_test.cpp; see bwamem.cpp for the envelope it enforces. */
 int  bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0,

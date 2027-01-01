@@ -9,6 +9,9 @@
 #   default PE         -> lazy on where pass-0 banding runs; the stats must show
 #                         rescued regions inserted with score2 pending, or the
 #                         identity would be vacuous
+#   --extend-csub with the chain gate
+#                      -> lazy on: a redone pair must be charged the chains
+#                         dropped for its reads again, so its snapshot needs them
 #   --alt-project      -> lazy on, in keep-alt and in primary mode (the lift
 #                         runs before rescue and reads no csub); the stats must
 #                         show score2 pending. The primary leg also compares the
@@ -54,7 +57,7 @@
 #                         ("ksw_align2 disagrees with the banded result")
 #
 # The lazy legs compute a pending score2 where the emit reads it (inline reads):
-# no pair may be redone. The legs that leave score2 pending (default PE, the
+# no pair may be redone. The legs that leave score2 pending (default PE, --extend-csub, the
 # three --alt-project primary-assembly legs, -u) also run with inline reads off
 # (BWA3_RESCUE_LAZY_INLINE=0, the fallback: a pair whose emit read one is
 # snapshotted and redone at the end of its chunk), with BWA3_RESCUE_LAZY_SCALAR=0
@@ -363,10 +366,14 @@ total_inline=0
 total_batched=0
 total_scalar=0
 for t in 1 4; do
-    for mode in plain alt altpri altdem alttrace altxb meth methband ins0; do
+    for mode in plain csub alt altpri altdem alttrace altxb meth methband ins0; do
         LEG_ENV=()
         case "$mode" in
             plain) idx=ref.fa f1=r1.fq f2=r2.fq opts=() ;;
+            csub)
+                idx=ref.fa f1=r1.fq f2=r2.fq
+                opts=(--max-extend-chains 20 --extend-tie-frac 1 --extend-tie-floor 1 --extend-csub)
+                ;;
             alt) idx=ref.fa f1=r1.fq f2=r2.fq opts=(--alt-project keep-alt) ;;
             altpri) idx=ref.fa f1=r1.fq f2=r2.fq opts=(--alt-project primary) ;;
             altdem) idx=dm.fa f1=d1.fq f2=d2.fq opts=(--alt-project primary -U 0) ;;
@@ -394,7 +401,7 @@ for t in 1 4; do
         pe="$(pending "eager.$tag.err")"
         [ "$pe" -eq 0 ] || fail "BWA3_RESCUE_LAZY=0 left score2 pending ($tag: lazy_pending=$pe)"
         case "$mode" in
-            plain | ins0)
+            plain | csub | ins0)
                 [ "$expect_lazy" -eq 0 ] || [ "$pl" -gt 0 ] \
                     || fail "no score2 left pending in the $mode leg ($tag): the identity is vacuous"
                 total=$((total + pl))
@@ -446,7 +453,7 @@ for t in 1 4; do
         [ "$pr" -eq 0 ] || fail "inline score2 reads redid $pr pairs ($tag)"
         echo "PASS: lazy == eager score2 ($tag); lazy_pending=$pl"
         case "$mode" in
-            plain | alt | altpri | altdem | altxb | ins0)
+            plain | csub | alt | altpri | altdem | altxb | ins0)
                 ci="$(computed "lazy.$tag.err")"
                 [ "$expect_lazy" -eq 0 ] || [ "$ci" -gt 0 ] \
                     || fail "inline reads computed no pending score2 ($tag): the identity is vacuous"
@@ -481,8 +488,8 @@ for t in 1 4; do
     done
 done
 if [ "$expect_lazy" -eq 1 ]; then
-    [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default, --alt-project and -O 6,0 legs -- the identity is vacuous"
-    echo "PASS: default, --alt-project and -O 6,0 legs left $total rescued score2 values pending"
+    [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default, --extend-csub, --alt-project and -O 6,0 legs -- the identity is vacuous"
+    echo "PASS: default, --extend-csub, --alt-project and -O 6,0 legs left $total rescued score2 values pending"
     [ "$total_inline" -gt 0 ] && [ "$total_batched" -gt 0 ] && [ "$total_scalar" -gt 0 ] \
         || fail "a lazy leg computed no pending score2 (inline $total_inline, batched $total_batched, scalar $total_scalar) -- its identity is vacuous"
     echo "PASS: pending score2 values computed: $total_inline inline, $total_batched through the batched kernel, $total_scalar through the scalar kernel"

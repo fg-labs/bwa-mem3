@@ -2950,6 +2950,40 @@ static inline int chain_rank(const int *w, int n, int i, bool sorted)
     return rank;
 }
 
+/* Append chain c, of weight w, to the dropped chains. n_chains: how many chains the read
+ * has, a bound on the list that makes one allocation enough. */
+static inline void dropped_push(mem_dropped_v *v, const mem_chain_t *c, int w, int n_chains)
+{
+    if (v->a == NULL) {
+        v->a = (mem_dropped_t *) malloc(n_chains * sizeof(mem_dropped_t));
+        xassert(v->a != NULL, "out of memory: dropped chains");
+        v->m = n_chains;
+    }
+    xassert(v->n < v->m, "more dropped chains than chains");
+    const mem_seed_t *last = &c->seeds[c->n - 1];
+    v->a[v->n++] = { w, chn_beg(*c), chn_end(*c), c->meth_hypothesis, c->seeds->rbeg, last->rbeg + last->len };
+}
+
+mem_capped_t *mem_capped_copy(const mem_capped_t *capped)
+{
+    if (capped == NULL) return NULL;
+    size_t n = 1;   /* the end entry */
+    while (capped[n - 1].w > 0) n++;
+    mem_capped_t *copy = (mem_capped_t *) malloc(n * sizeof(mem_capped_t));
+    xassert(copy != NULL, "out of memory: dropped-chain list");
+    memcpy(copy, capped, n * sizeof(mem_capped_t));
+    return copy;
+}
+
+int mem_capped_weight(const mem_capped_t *capped, int qb, int qe, float mask_level)
+{
+    int w = 0;
+    if (capped == NULL) return 0;
+    for (const mem_capped_t *c = capped; c->w > 0; c++)
+        if (c->w > w && (c->qe == 0 || mem_qspan_overlap(c->qb, c->qe, qb, qe, mask_level))) w = c->w;
+    return w;
+}
+
 /* --max-extend-chains: cap the number of chains that reach banded-SW extension
  * to the top `max_n` by chain weight (applied after mem_chain_flt). The dropped
  * chains are the lowest-weight secondaries; on holodeck truth (sim-wgs-place)
@@ -2957,12 +2991,12 @@ static inline int chain_rank(const int *w, int n, int i, bool sorted)
  * cutting extension work -- errors it does add land in low-MAPQ multimappers,
  * not confident calls. Opt-in speed lever (bundled into --fast); NOT
  * byte-identical (drops candidate secondaries, so XS/secondary/MAPQ can move on
- * multi-mapping reads). Always keeps >= 1 chain. Returns the new chain count. */
+ * multi-mapping reads). Always keeps >= 1 chain. Returns the new chain count.
+ * The dropped chains are appended to dropped (unless it is NULL), for --extend-csub. */
 #define MAX_EXTEND_CHAINS_CAP 4096
 int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int tie_floor,
-                         int *capped_w_out)
+                         mem_dropped_v *dropped)
 {
-    if (capped_w_out) *capped_w_out = 0;  /* max weight among dropped chains, for csub */
     /* The competitiveness gate applies even when the count cap does NOT engage
      * (n <= max_n): a read with a handful of chains still pays banded-SW for every
      * non-competitive one, and those reads are the bulk of the workload. Gating only
@@ -2990,7 +3024,7 @@ int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int t
         const int rank = chain_rank(w, n, i, sorted);
         if ((!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate)) a[k++] = a[i];
         else {
-            if (capped_w_out && w[i] > *capped_w_out) *capped_w_out = w[i];
+            if (dropped) dropped_push(dropped, &a[i], w[i], n);
             if (a[i].m > SEEDS_PER_CHAIN) free(a[i].seeds);
         }
     }
@@ -3012,11 +3046,10 @@ int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int t
  * true anchor is virtually always among a read's higher-ranked chains. */
 #define MATE_CONCORDANT_WINDOW_FALLBACK 1000  /* used only in --auto before the insert size is estimated (e.g. first chunk) */
 #define MATE_SCAN_MAX 256
-static int mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n,
+int mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n,
         const mem_chain_t *mate, int mate_n, const bntseq_t *bns, int64_t win,
-        float tie_frac, int tie_floor, int *capped_w_out)
+        float tie_frac, int tie_floor, mem_dropped_v *dropped)
 {
-    if (capped_w_out) *capped_w_out = 0;  /* max weight among dropped chains, for csub */
     /* See mem_chain_cap_extend: the competitiveness gate also applies when the count
      * cap does not engage. tie_frac <= 0 preserves the original early-return exactly. */
     const int cap_on = max_n > 0;
@@ -3055,9 +3088,9 @@ static int mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n,
         }
         if (keep) a[k++] = a[i];
         else {
-            /* --extend-csub: remember the heaviest chain we dropped, so the SAM stage
-             * can seed the pruned competitor back into MAPQ (mem_seed_capped_sub). */
-            if (capped_w_out && w[i] > *capped_w_out) *capped_w_out = w[i];
+            /* --extend-csub: remember the chains we dropped, so the SAM stage can
+             * seed a pruned competitor back into MAPQ (mem_seed_capped_sub). */
+            if (dropped) dropped_push(dropped, &a[i], w[i], n);
             if (a[i].m > SEEDS_PER_CHAIN) free(a[i].seeds);
         }
     }
@@ -4991,10 +5024,7 @@ int mem_kernel1_core(FMI_search *fmi,
     if (tot_len == 0) {
         for (int l = 0; l < nseq; ++l) {
             kv_init(chain_ar[l]);
-            chain_ar[l].capped_w = 0;  /* Pass 2 (which sets this) is skipped on this
-                                        * early return; kv_init leaves it uninitialized.
-                                        * Harmless for output (no regions) but the
-                                        * --dedup-reads VERIFY instrument compares it. */
+            kv_init(chain_ar[l].dropped);  /* Pass 2, which sets it, is skipped on this return */
         }
         return 1;
     }
@@ -5067,20 +5097,20 @@ int mem_kernel1_core(FMI_search *fmi,
     for (int l=0; l<nseq; l++)
     {
         chn = &chain_ar[l];
-        int capped_w = 0;
+        kv_init(chn->dropped);
+        mem_dropped_v *dropped_out = opt->extend_csub ? &chn->dropped : NULL;
         if (cap_mate_concordant && (l ^ 1) < nseq) {
             int ml = l ^ 1;  /* interleaved PE: mate is the sibling index */
             chn->n = mem_chain_cap_extend_mate(chn->a, chn->n, opt->max_extend_chains,
                                                chain_ar[ml].a, chain_ar[ml].n,
                                                chain_bns, mate_win,
                                                opt->extend_tie_frac, opt->extend_tie_floor,
-                                               &capped_w);
+                                               dropped_out);
         } else {
             chn->n = mem_chain_cap_extend(chn->a, chn->n, opt->max_extend_chains,
                                           opt->extend_tie_frac, opt->extend_tie_floor,
-                                          &capped_w);
+                                          dropped_out);
         }
-        chn->capped_w = opt->extend_csub ? capped_w : 0;  /* carried to worker_sam via regs */
     }
     printf_(VER, "7. Done mem_chain_flt..\n");
 
@@ -5105,6 +5135,113 @@ int mem_kernel1_core(FMI_search *fmi,
     printf_(VER, "8. Done mem_flt_chained_seeds..\n");
 
     return 1;
+}
+
+/* Bases of query[0, qlen) that an alignment of score h0 ending just before them extends over on
+ * target[0, tlen), in a band of w: up to the best local score, or all of them when that costs less
+ * than the clip penalty. The choice seed extension makes. */
+static int dropped_reach(const mem_opt_t *opt, const int8_t *mat, int w, int qlen, const uint8_t *query,
+                         int tlen, const uint8_t *target, int pen_clip, int h0)
+{
+    int qle, tle, gtle, gscore, max_off;
+    if (qlen <= 0 || tlen <= 0) return 0;
+    const int score = ksw_extend2(qlen, query, tlen, target, meth_mat_m(opt, mat), mat, opt->o_del, opt->e_del,
+                                  opt->o_ins, opt->e_ins, w, pen_clip, opt->zdrop, h0,
+                                  &qle, &tle, &gtle, &gscore, &max_off);
+    return gscore <= 0 || gscore <= score - pen_clip ? qle : qlen;
+}
+
+/* Grow d's query span from its seeds to what an extension of the chain would cover. bns, pac and
+ * query are what its extension would have used: under --meth the original reference and read. */
+static void dropped_extend(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                           const uint8_t *query, mem_dropped_t *d)
+{
+    const int64_t l_ref = bns->l_pac << 1;
+    const int8_t *mat = opt->mat;
+    if (opt->meth_mode) {   /* strand-adjusted, as in mem_flt_chained_seeds */
+        int m_unused;
+        mat = meth_model_mat(opt, d->meth_hypothesis >= 0 && d->rb >= bns->l_pac ? d->meth_hypothesis ^ 1
+                                                                                 : d->meth_hypothesis, &m_unused);
+    }
+    const int h0 = d->w * opt->a;
+    /* How far to follow it from its diagonal: -w, or the longest gap the read's bases can pay for. */
+    const int w = std::min(opt->w, cal_max_gap(opt, l_query));
+    std::vector<uint8_t> ref(l_query + w + 64);
+    /* Fetch [rb, re), clamped to the contig and strand of the chain's base at mid. */
+    auto fetch = [&](int64_t rb, int64_t mid, int64_t re, int64_t *len) -> int64_t {
+        int rid;
+        if (rb < 0) rb = 0;
+        if (re > l_ref) re = l_ref;
+        bns_fetch_seq_into(bns, pac, &rb, mid, &re, &rid, ref.data(), len);
+        if (meth_mat_m(opt, mat) == METH_M) meth_label_window(ref.data(), *len, rb, rid, bns, pac, NULL);
+        return rb;
+    };
+    int64_t len;
+    const int qb = d->qb, qe = d->qe;
+    if (qb > 0) {
+        const int tlen = (int) (d->rb - fetch(d->rb - qb - w, d->rb, d->rb + 1, &len));
+        std::vector<uint8_t> left(query, query + qb);
+        std::reverse(left.begin(), left.end());
+        std::reverse(ref.begin(), ref.begin() + tlen);
+        d->qb -= dropped_reach(opt, mat, w, qb, left.data(), tlen, ref.data(), opt->pen_clip5, h0);
+    }
+    if (qe < l_query) {
+        fetch(d->re - 1, d->re - 1, d->re + (l_query - qe) + w, &len);
+        d->qe += dropped_reach(opt, mat, w, l_query - qe, query + qe, (int) len - 1, ref.data() + 1, opt->pen_clip3, h0);
+    }
+}
+
+/* Whether dropped chain d, charged to every region, would lower the MAPQ of one that its seeds
+ * miss, below what its other competitors leave: the regions on the same bases and the chains
+ * already in capped. If so, it is worth measuring where d aligns. This can miss such a region: a
+ * hit on its bases that primary marking gives to a third region is taken for its competitor. d then
+ * counts against every region without having been measured. */
+static bool dropped_lowers_mapq(const mem_opt_t *opt, const bntseq_t *bns, const mem_alnreg_v *regs,
+                                const mem_capped_t *capped, const mem_dropped_t *d)
+{
+    /* An ALT hit does not compete with a primary-assembly one. mem_alnreg_t::is_alt is not set yet. */
+    auto is_alt = [&](const mem_alnreg_t &p) { return p.rid >= 0 && bns->anns[p.rid].is_alt; };
+    for (size_t i = 0; i < regs->n; ++i) {
+        mem_alnreg_t r = regs->a[i];
+        if (mem_qspan_overlap(d->qb, d->qe, r.qb, r.qe, opt->mask_level)) continue;
+        r.sub = std::max(r.sub, mem_capped_weight(capped, r.qb, r.qe, opt->mask_level) * opt->a);
+        const bool r_alt = is_alt(r);
+        for (size_t j = 0; j < regs->n; ++j)
+            if (j != i && regs->a[j].score > r.sub && (r_alt || !is_alt(regs->a[j]))
+                && mem_alnreg_qoverlap(&r, &regs->a[j], opt->mask_level))
+                r.sub = regs->a[j].score;
+        const int mapq = mem_approx_mapq_se(opt, &r);
+        r.sub = std::max(r.sub, std::min(d->w * opt->a, r.score - 1));   /* as mem_seed_capped_sub */
+        if (mem_approx_mapq_se(opt, &r) < mapq) return true;
+    }
+    return false;
+}
+
+mem_capped_t *mem_capped_list(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                              const uint8_t *query, const mem_alnreg_v *regs, mem_dropped_v *dropped)
+{
+    if (dropped->n == 0) return NULL;
+    /* One more for the chain that is not measured, and the end entry. */
+    mem_capped_t *capped = (mem_capped_t *) calloc(std::min(dropped->n, (size_t) MEM_DROPPED_EXTEND_MAX) + 2,
+                                                   sizeof(mem_capped_t));
+    xassert(capped != NULL, "out of memory: dropped-chain list");
+    for (int k = 0;; ++k) {
+        mem_dropped_t *d = std::max_element(dropped->a, dropped->a + dropped->n,
+                                            [](const mem_dropped_t &x, const mem_dropped_t &y) { return x.w < y.w; });
+        if (d->w <= 0) break;
+        /* Past the limit, or tied with the first chain past it. That one would be listed without a
+         * span and count everywhere, so where a chain of its weight aligns makes no difference. */
+        const auto ties = std::count_if(dropped->a, dropped->a + dropped->n,
+                                        [d](const mem_dropped_t &x) { return x.w == d->w; });
+        if (k + ties > MEM_DROPPED_EXTEND_MAX || !dropped_lowers_mapq(opt, bns, regs, capped, d)) {
+            capped[k].w = d->w;   /* counts everywhere, so no lighter chain matters */
+            break;
+        }
+        dropped_extend(opt, bns, pac, l_query, query, d);
+        capped[k] = { d->w, d->qb, d->qe };
+        d->w = 0;
+    }
+    return capped;
 }
 
 int mem_meth_alt_live(const mem_opt_t *opt, const uint8_t *is_alt_contig, const mem_alnreg_v *regs)
@@ -5252,10 +5389,14 @@ int mem_kernel2_core(FMI_search *fmi,
                                          aln_pac,
                                          dd_query,
                                          regs[l].n, regs[l].a, dd_mat);
+        /* --extend-csub: the SAM stage charges the dropped chains to these regions. */
+        mem_dropped_v *dropped = &chain_ar[l].dropped;
+        regs[l].capped = mem_capped_list(opt, aln_bns, aln_pac, seq_[l].l_seq, dd_query, &regs[l], dropped);
+        kv_destroy(*dropped);
+        kv_init(*dropped);
         /* SAM-A18: stamp is_alt in this same pass. Each read's regions are now
          * final (dedup done) and is_alt is not read by any later read's dedup,
          * so folding the former separate full pass in here is byte-identical. */
-        regs[l].capped_w = chain_ar[l].capped_w;  /* ride the dropped-weight to worker_sam */
         for (i = 0; i < regs[l].n; ++i)
         {
             mem_alnreg_t *p = &regs[l].a[i];
@@ -5507,7 +5648,7 @@ static void worker_meth_alt_realign(worker_t *w, int seq_id, int n, int tid, con
                          /* meth_alt_live */ NULL, /* meth_realign */ 1);
         for (int j = 0; j < m; ++j) {
             const int g = seq_id + picked[off + j];
-            free(w->regs[g].a);
+            mem_alnreg_v_free(&w->regs[g]);
             w->regs[g] = regs[j];
             if (w->alt_oa) w->alt_oa[g] = oa[j];
             if (w->alt_src) {
@@ -5570,6 +5711,7 @@ static void worker_bwt_memo(worker_t *w, int seq_id, int batch_size, int tid,
             --j;
         } else {
             kv_init(cw[l]);
+            kv_init(cw[l].dropped);   /* not the moved REP's list, which one read must own */
         }
     }
     xassert(j == -1, "read_memo: REP scatter cursor mismatch");
@@ -5738,10 +5880,10 @@ int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
  * mem_alnreg_t is POD (its only pointer, ->c, is dangling-by-design and NULL'd
  * at kernel2 exit), so a plain memcpy is a valid deep copy. Capacity m := n is fine -- the SAM stage's
  * rescue kv_push appends realloc on n == m. Ownership matches worker_sam's
- * free(w->regs[i].a): each DUP owns an independent allocation. */
+ * mem_alnreg_v_free(&w->regs[i]): each DUP owns independent allocations. */
 static inline void read_memo_copy_regs(mem_alnreg_v *dst, const mem_alnreg_v *src)
 {
-    free(dst->a);
+    mem_alnreg_v_free(dst);
     const int n = (int) src->n;
     if (n > 0) {
         dst->a = (mem_alnreg_t *) malloc((size_t) n * sizeof(mem_alnreg_t));
@@ -5751,10 +5893,10 @@ static inline void read_memo_copy_regs(mem_alnreg_v *dst, const mem_alnreg_v *sr
         dst->a = NULL;
     }
     dst->n = dst->m = (size_t) n;
-    /* --extend-csub side channel: the dropped-chain weight rides the vector, not
+    /* --extend-csub side channel: the dropped-chain list rides the vector, not
      * the regions, so it must be copied too or a DUP loses its csub seed and
      * --dedup-reads on/off stop being byte-identical under --extend-csub. */
-    dst->capped_w = src->capped_w;
+    dst->capped = mem_capped_copy(src->capped);
 }
 
 /* [dedup-reads] VERIFY (BWAMEM3_DEDUP_READS_VERIFY): the first mem_alnreg_t field
@@ -5786,9 +5928,15 @@ static void read_memo_verify_regs(const mem_alnreg_v *dup, const mem_alnreg_v *r
     if (dup->n != rep->n)
         err_fatal_quick(__func__, "dedup-reads VERIFY: read %d has n=%zu but its representative has n=%zu",
                         read_idx, dup->n, rep->n);
-    if (dup->capped_w != rep->capped_w)
-        err_fatal_quick(__func__, "dedup-reads VERIFY: read %d has capped_w=%d but its representative has capped_w=%d",
-                        read_idx, dup->capped_w, rep->capped_w);
+    if ((dup->capped != NULL) != (rep->capped != NULL))
+        err_fatal_quick(__func__, "dedup-reads VERIFY: read %d has %s dropped chains but its representative has %s",
+                        read_idx, dup->capped ? "some" : "no", rep->capped ? "some" : "none");
+    for (const mem_capped_t *d = dup->capped, *r = rep->capped; d != NULL; ++d, ++r) {
+        if (d->w != r->w || d->qb != r->qb || d->qe != r->qe)
+            err_fatal_quick(__func__, "dedup-reads VERIFY: read %d dropped chain w=%d [%d,%d) but its representative has w=%d [%d,%d)",
+                            read_idx, d->w, d->qb, d->qe, r->w, r->qb, r->qe);
+        if (d->w == 0) break;
+    }
     for (size_t i = 0; i < dup->n; ++i) {
         const char *f = read_memo_alnreg_field_diff(&dup->a[i], &rep->a[i]);
         if (f)
@@ -6032,8 +6180,8 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
                               lazy,
                               w->alt_src ? &w->alt_src[i] : NULL);
 
-        free(w->regs[i].a);
-        free(w->regs[i+1].a);
+        mem_alnreg_v_free(&w->regs[i]);
+        mem_alnreg_v_free(&w->regs[i+1]);
         if (w->alt_src) {
             mem_meth_project_release(&w->alt_src[i]);
             mem_meth_project_release(&w->alt_src[i+1]);
@@ -6075,12 +6223,12 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
             const int64_t mark_id = mem_tie_break_id(w->opt, w->seqs[i].name, mem_index_id(w, i));
             mem_mark_primary_se_rec(w->opt, w->regs[i].n, w->regs[i].a, mark_id);
             if (w->opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(w->opt->T, &w->regs[i]);
-            mem_seed_capped_sub(&w->regs[i], w->opt->a);  /* --extend-csub (no-op when off) */
+            mem_seed_capped_sub(&w->regs[i], w->opt->a, w->opt->mask_level);  /* --extend-csub (no-op when off) */
             /* D3 (--meth): emit in ORIGINAL coords/alphabet via mem_aln_bns/pac. */
             mem_reg2sam(w->opt, mem_aln_bns(w), mem_aln_pac(w), &w->seqs[i],
                         &w->regs[i], 0, 0, w->alt_oa ? &w->alt_oa[i] : NULL, mark_id,
                         w->alt_src ? &w->alt_src[i] : NULL);
-            free(w->regs[i].a);
+            mem_alnreg_v_free(&w->regs[i]);
             if (w->alt_src) mem_meth_project_release(&w->alt_src[i]);
         }
     }
@@ -6739,19 +6887,21 @@ int bwamem3_mark_primary_se_ref(const mem_opt_t *opt, int n, mem_alnreg_t *a, in
  * Integrated interface *
  ************************/
 
-/* --extend-csub: seed each PRIMARY region's csub with a calibrated estimate of the
+/* --extend-csub: seed each PRIMARY region's sub with a calibrated estimate of the
  * best chain the cap/gate dropped before extension, so MAPQ (which reads
- * max(sub, csub)) reflects the pruned competitor instead of inflating. The estimate
+ * max(sub, csub)) reflects the pruned competitor instead of inflating. A dropped chain
+ * shown to align to another part of the read (mem_capped_list), such as the other piece
+ * of a split read, is not a competitor and is not charged. The estimate
  * scales the dropped chain's weight by the all-match rate (weight*a; the PE path in
  * mem_capped_pair_subo deliberately uses the observed per-base rate instead, since a
  * pair score sums two estimates), and is clamped strictly below the region's own
  * score, so it lowers MAPQ proportionally rather than forcing it to 0 (the UNCLAMPED
  * weight*a version tripped `sub >= score -> return 0`, which the PE MAPQ
  * recombination then turned into spurious promotions). No-op when nothing was
- * dropped (capped_w == 0), so --extend-csub off is byte-identical. */
-void mem_seed_capped_sub(mem_alnreg_v *a, int match_a)
+ * dropped (capped == NULL), so --extend-csub off is byte-identical. */
+void mem_seed_capped_sub(mem_alnreg_v *a, int match_a, float mask_level)
 {
-    if (a->capped_w <= 0) return;
+    if (a->capped == NULL) return;
     for (size_t r = 0; r < a->n; ++r) {
         mem_alnreg_t *p = &a->a[r];
         if (p->secondary >= 0) continue;            /* primary regions only */
@@ -6759,7 +6909,7 @@ void mem_seed_capped_sub(mem_alnreg_v *a, int match_a)
         if (span <= 0 || p->score <= 0) continue;
         /* TUNING(csub): all-match rate (weight*a). The clamp below is what makes this
          * safe (the naive unclamped weight*a tripped `sub>=score -> mapq 0`). */
-        long est = (long)a->capped_w * match_a;
+        long est = (long)mem_capped_weight(a->capped, p->qb, p->qe, mask_level) * match_a;
         if (est >= p->score) est = p->score - 1;    /* clamp: never force mapq 0 */
         /* Seed the pruned competitor into `sub`, NOT `csub`. csub is the tandem-hit slot,
          * capped mate-BLIND after the +40 PE pair promotion (bwamem_pair.cpp) -- routing a
@@ -8076,8 +8226,7 @@ void mem_meth_project_release(mem_alnreg_v *snapshot)
     if (snapshot == NULL) return;
     if (snapshot->a && meth_project_trace_enabled())
         meth_project_stats.live.fetch_sub(snapshot->n * sizeof(mem_alnreg_t), std::memory_order_relaxed);
-    free(snapshot->a);
-    *snapshot = {};
+    mem_alnreg_v_free(snapshot);
 }
 
 /* Release a snapshot a second capture of the same read replaces (the seed
@@ -8107,7 +8256,7 @@ void mem_meth_project_capture(const mem_alnreg_v *regions, mem_alnreg_v *snapsho
     xassert(snapshot->a != NULL, "out of memory: ALT source snapshot");
     memcpy(snapshot->a, regions->a, regions->n * sizeof(mem_alnreg_t));
     snapshot->n = snapshot->m = regions->n;
-    snapshot->capped_w = regions->capped_w;
+    snapshot->capped = mem_capped_copy(regions->capped);
     if (meth_project_trace_enabled()) {
         meth_project_stats.snapshots.fetch_add(1, std::memory_order_relaxed);
         meth_project_live_add(snapshot->n * sizeof(mem_alnreg_t));
@@ -8173,11 +8322,11 @@ int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const ui
     std::vector<mem_alnreg_t> shadow;
     mem_meth_project_regions(opt, bns, pac, read, snapshot, &shadow);
     for (auto &r : shadow) r.sub_n = 0;
-    mem_alnreg_v v{shadow.size(), shadow.size(), shadow.data(), snapshot->capped_w};
+    mem_alnreg_v v{shadow.size(), shadow.size(), shadow.data(), snapshot->capped};
     // Independent selection, with the same read ID and ordinary tie policy.
     mem_mark_primary_se(opt, (int) v.n, v.a, id);
     if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
-    mem_seed_capped_sub(&v, opt->a);
+    mem_seed_capped_sub(&v, opt->a, opt->mask_level);
     for (size_t k = 0; k < real->n; ++k) {
         cap[k] = 255;
         if (placement_matched) placement_matched[k] = 0;
@@ -8254,11 +8403,11 @@ static int mem_meth_blind_se_caps(const mem_opt_t *opt, const bntseq_t *bns, con
         if (bound[k] > 0 && (c[k].secondary < 0 || (int64_t)c[k].score + bound[k] >= thr))
             mem_meth_blind_rescore(opt, bns, pac, s->l_seq, query.data(), &c[k]);
     }
-    mem_alnreg_v v = { (size_t)n, (size_t)n, c.data(), a->capped_w };
+    mem_alnreg_v v = { (size_t)n, (size_t)n, c.data(), a->capped };
     // with the real pass's hashes: re-deriving them from the sorted order could swap equal scores
     mem_mark_primary_se_impl(opt, n, v.a, id, h.data(), false);
     if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
-    mem_seed_capped_sub(&v, opt->a);
+    mem_seed_capped_sub(&v, opt->a, opt->mask_level);
     // each region at the MAPQ the shadow writes for it (a supplementary record's lowered one)
     for (int j = 0; j < n; ++j)
         cap[c[j].dedup_re_rank] = mem_meth_blind_emitted_mapq(opt, &v, j);

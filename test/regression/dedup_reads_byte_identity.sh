@@ -193,6 +193,63 @@ for p in dash nlow; do
     ok "seed-stage conversion CHECK_BASES holds ($p: duplicate bases == representative bases)"
 done
 
+# --fast: each read also carries the chains its cap dropped, which lower its MAPQ at
+# the SAM stage, so a duplicate needs its representative's. Each R1 is a phix piece of 80
+# bases that a copy of phix with a substitution every 80 bases also matches, more weakly,
+# and a 70-base piece from elsewhere; both weaker chains are dropped. R2 lies downstream.
+# Non-vacuity: dropped chains must change the MAPQ of some of these records.
+{
+    cat "$W/phix.fa"
+    awk '/^>/ { next } { s = s $0 } END {
+        printf ">copy\n"
+        for (i = 1; i <= length(s); i++) {
+            c = toupper(substr(s, i, 1))
+            if (i % 80 == 0) c = c == "A" ? "C" : c == "C" ? "G" : c == "G" ? "T" : "A"
+            printf "%s", c
+        }
+        printf "\n"
+    }' "$W/phix.fa"
+} > "$W/fast.fa" || fail "generate --fast reference"
+"$BWA_MEM3" index "$W/fast.fa" > /dev/null 2>&1 || fail "index --fast reference"
+awk -v out="$W/fast" '/^>/ { next } { s = s toupper($0) } END {
+    c["A"] = "T"; c["C"] = "G"; c["G"] = "C"; c["T"] = "A"
+    q = sprintf("%150s", ""); gsub(/ /, "I", q)
+    for (i = 0; i < 300; i++) {
+        p = (i * 37) % 2000
+        r1 = substr(s, p + 1, 80) substr(s, p + 2501, 70)
+        r2 = ""
+        for (j = 150; j >= 1; j--) r2 = r2 c[substr(s, p + 200 + j, 1)]
+        for (r = 0; r < 8; r++) {
+            printf "@f_%d_%d\n%s\n+\n%s\n", i, r, r1, q > (out "_1.fq")
+            printf "@f_%d_%d\n%s\n+\n%s\n", i, r, r2, q > (out "_2.fq")
+        }
+    }
+}' "$W/phix.fa" || fail "generate --fast fixture"
+fast() { # fast <tag> <mode> <threads> [env...]
+    local tag=$1 mode=$2 t=$3
+    shift 3
+    env "$@" "$BWA_MEM3" mem --fast --dedup-reads "$mode" -t "$t" "$W/fast.fa" \
+        "$W/fast_1.fq" "$W/fast_2.fq" 2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
+        || fail "$tag: mem run failed: $(tail -1 "$W/$tag.err")"
+}
+fast fast_off off 1
+fast fast_on_t1 on 1 BWAMEM3_DEDUP_READS_STATS=1
+fast fast_on_t4 on 4
+fast fast_auto auto 4
+fast fast_verify on 4 BWAMEM3_DEDUP_READS_VERIFY=1
+for tag in fast_on_t1 fast_on_t4 fast_auto fast_verify; do
+    cmp "$W/fast_off.sam" "$W/$tag.sam" || fail "--fast $tag != off"
+done
+grep 'dedup-reads-stats' "$W/fast_on_t1.err" | grep -q 'final=ON' || fail "--fast: memo not engaged"
+# The gate with its charge and without it: MAPQ must differ.
+"$BWA_MEM3" mem --max-extend-chains 20 --extend-tie-frac 0.95 --extend-tie-floor 1 -t 4 "$W/fast.fa" \
+    "$W/fast_1.fq" "$W/fast_2.fq" 2> /dev/null | grep -v '^@' > "$W/uncharged.sam" || fail "uncharged run failed"
+"$BWA_MEM3" mem --max-extend-chains 20 --extend-tie-frac 0.95 --extend-tie-floor 1 --extend-csub -t 4 "$W/fast.fa" \
+    "$W/fast_1.fq" "$W/fast_2.fq" 2> /dev/null | grep -v '^@' > "$W/charged.sam" || fail "charged run failed"
+nc=$(cut -f5 "$W/charged.sam" | paste - <(cut -f5 "$W/uncharged.sam") | awk '$1 != $2 { n++ } END { print n + 0 }')
+[[ "$nc" -gt 0 ]] || fail "--fast: no dropped chain lowers a MAPQ; fixture is vacuous"
+ok "--fast: dropped chains travel with a duplicate (on -t1 == on -t4 == auto == VERIFY == off; they set $nc MAPQs)"
+
 # --meth: the memo also runs under --meth, keyed on each read's ORIGINAL bases
 # and read number (extension scores meth_orig_seq, not the projected read
 # kernel1 seeds on). Reads are bisulfite-converted deterministically (R1 C->T

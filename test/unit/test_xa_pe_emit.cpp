@@ -127,7 +127,7 @@ struct PairRun {
 
     void run(uint64_t id) {
         mem_alnreg_v a[2];
-        for (int e = 0; e < 2; ++e) a[e].n = a[e].m = regs[e].size(), a[e].a = regs[e].data(), a[e].capped_w = 0;
+        for (int e = 0; e < 2; ++e) a[e].n = a[e].m = regs[e].size(), a[e].a = regs[e].data(), a[e].capped = NULL;
         mem_cache *mmc = (mem_cache *)calloc(1, sizeof(mem_cache));
         REQUIRE(mmc != NULL);
         int32_t gcnt = 0;

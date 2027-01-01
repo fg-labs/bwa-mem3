@@ -3245,7 +3245,7 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    --no-band-cert  disable the certified adaptive extension band (on by default): run the full-width extension ladder for every pair instead of the narrow-probe-plus-certificate. The certified band is byte-identical to full-width, so on a plain run this only removes the speedup; it has no effect under --fast, --adaptive-band, or --no-adaptive-band (which already disable the certified band). Escape hatch / A-B handle [%s]\n", opt->band_cert? "on":"off");
     fprintf(stderr, "    --extend-mate-concordant[=INT]  when --max-extend-chains caps a PE read, also keep any chain concordant (same contig, FR, within INT bp) with a mate chain; recovers the true pair's low-weight chain the cap would drop (mainly --meth). Bare = auto (window = estimated proper-pair insert high bound); =INT = fixed bp; =0 = off. Opt-in, NOT byte-identical [%s]\n", opt->mate_concordant_window? (opt->mate_concordant_window<0? "auto":"fixed") : "off");
     fprintf(stderr, "    --extend-tie-frac FLOAT  extend a chain (ranked at/after --extend-tie-floor) only if its (integer) weight >= floor(FLOAT * the best chain's weight) -- trims non-competitive tail chains from banded-SW while still extending genuine near-ties. The threshold is truncated to an integer, so e.g. best=19 with FLOAT=0.95 gates at 18, not 18.05. Complements --max-extend-chains (the count cap) and also gates on its own when that cap is off; must be in [0,1]; opt-in, NOT byte-identical (0 = off) [%g]\n", opt->extend_tie_frac);
-    fprintf(stderr, "    --extend-csub  when --extend-tie-frac/--max-extend-chains drops chains, seed the primary's competitor score with a calibrated estimate of the best dropped chain so MAPQ is not inflated by the pruning; opt-in, NOT byte-identical [%s]\n", opt->extend_csub? "on":"off");
+    fprintf(stderr, "    --extend-csub  when --extend-tie-frac/--max-extend-chains drops chains, seed each primary alignment's competitor score with a calibrated estimate of the best dropped chain, unless that chain is shown to align to another part of the read (by the mask level, -X FLOAT [%.2f]), so MAPQ is not inflated by the pruning; opt-in, NOT byte-identical [%s]\n", opt->mask_level, opt->extend_csub? "on":"off");
     fprintf(stderr, "    --extend-tie-floor INT  extend at least the top-INT chains regardless of --extend-tie-frac, but only within --max-extend-chains (the count cap runs first, so a floor above --max-extend-chains still keeps at most --max-extend-chains); 0 = no floor (the fraction gate governs from rank 0, best chain always kept); only meaningful with --extend-tie-frac > 0 [%d]\n", opt->extend_tie_floor);
     fprintf(stderr, "    -D FLOAT      drop chains shorter than FLOAT fraction of the longest overlapping chain [%.2f]\n", opt->drop_ratio);
     fprintf(stderr, "    -W INT        discard a chain if seeded bases shorter than INT [0]\n");
@@ -5662,11 +5662,15 @@ int main_mem(int argc, char *argv[])
          * of --max-extend-chains above (incl. meth's cap of 10): extend a capped
          * chain only if its weight is >= 0.95x the best chain's weight
          * (--extend-tie-frac 0.95), always keeping the top-1 chain
-         * (--extend-tie-floor 1), and seed the primary's competitor score with the
-         * best dropped chain so the pruning does not inflate MAPQ (--extend-csub).
+         * (--extend-tie-floor 1), and seed each primary's competitor score with the
+         * best dropped chain not shown to align to another part of the read, so the
+         * pruning does not inflate MAPQ (--extend-csub).
          * Truth-graded placement-neutral on wgs/exome/panel/meth and on a substrate
          * matched to real low-AS panel reads (net-favorable there: reduces confident
-         * and total mismapping); -11 to -17% wall on the bulk workloads. The two
+         * and total mismapping); -11 to -17% wall on the bulk workloads. Those figures
+         * predate the span check of mem_capped_list: the best dropped chain then
+         * counted against every alignment of the read. The check changes MAPQ but not
+         * placement, and adds up to 20 extensions per read. The two
          * --extend-tie-* levers honor an explicit user value (opt0); --extend-csub
          * has no opt-out flag and is forced on like --smem-dedup, since it only
          * matters when the cap/gate prunes, which --fast now always does. */

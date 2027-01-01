@@ -2,6 +2,7 @@
 // destination sequence, lose real grouping losers, or match by vector index.
 #include "htslib/sam.h"
 #include "doctest/doctest.h"
+#include "capped_list.h"
 #include "meth_bam.h"
 #include "fastmap.h"
 #include <memory>
@@ -141,8 +142,8 @@ struct ProjectFixture {
         a.meth_hypothesis = a.meth_strand_hyp = 1;
         return a;
     }
-    std::vector<mem_alnreg_t> shadow(std::vector<mem_alnreg_t> &source, int capped_w = 0) {
-        mem_alnreg_v snapshot{source.size(), source.size(), source.data(), capped_w};
+    std::vector<mem_alnreg_t> shadow(std::vector<mem_alnreg_t> &source) {
+        mem_alnreg_v snapshot{source.size(), source.size(), source.data(), nullptr};
         std::vector<mem_alnreg_t> out;
         mem_meth_project_regions(opt, &ref.bns, ref.pac.data(), &read, &snapshot, &out);
         return out;
@@ -156,8 +157,9 @@ struct ProjectFixture {
         mem_mark_primary_se(opt, (int) source.size(), source.data(), 17);
         return source;
     }
-    std::vector<int> caps(std::vector<mem_alnreg_t> &source, std::vector<mem_alnreg_t> &real, int capped_w = 0) {
-        mem_alnreg_v snapshot{source.size(), source.size(), source.data(), capped_w};
+    std::vector<int> caps(std::vector<mem_alnreg_t> &source, std::vector<mem_alnreg_t> &real,
+                          bwa_tests::CappedList capped = bwa_tests::CappedList({})) {
+        mem_alnreg_v snapshot{source.size(), source.size(), source.data(), capped.get()};
         mem_alnreg_v v{real.size(), real.size(), real.data(), 0};
         std::vector<int> cap(real.size(), 255);
         CHECK(mem_meth_project_se_caps(opt, &ref.bns, ref.pac.data(), &read, &v, &snapshot, 17, cap.data()) == 1);
@@ -187,25 +189,20 @@ struct OwnedWorker {
     worker_t *operator->() const { return w.get(); }
 };
 
-// Owns the real-region buffers in a worker's first `n` regs slots. worker_free
-// frees the slot array but not these buffers, and the SAM pass frees them
-// without clearing the slots, so a test calls handed_over() once emission has
-// taken them; until then, a failed REQUIRE still frees them. Declare it after
-// the OwnedWorker, so it runs first.
+// Owns the real regions, and their dropped-chain lists, in a worker's first `n`
+// regs slots. worker_free frees the slot array but not these buffers; the SAM pass
+// frees them and clears the slots. So whatever is still there when the test ends,
+// by a failed REQUIRE too, is freed here. Declare it after the OwnedWorker, so it
+// runs first.
 struct WorkerRegsGuard {
     worker_t &w;
     int n;
-    bool owned = true;
     WorkerRegsGuard(OwnedWorker &owner, int n_) : w(*owner), n(n_) {}
     WorkerRegsGuard(const WorkerRegsGuard &) = delete;
     WorkerRegsGuard &operator=(const WorkerRegsGuard &) = delete;
     ~WorkerRegsGuard() {
-        for (int i = 0; i < n; ++i) {
-            if (owned) free(w.regs[i].a);
-            w.regs[i] = {};
-        }
+        for (int i = 0; i < n; ++i) mem_alnreg_v_free(&w.regs[i]);
     }
-    void handed_over() { owned = false; }
 };
 
 // Owns mem_stream_t::cohort_seqs and the BAM records in it. It reads the pointer
@@ -468,7 +465,7 @@ TEST_CASE("pooled cohort emission consumes and releases both ALT source slots") 
     }
     // An inferred-model cohort reaches worker_sam_pe_round through the pooled SAM pass.
     mem_pair_and_emit_cohort(f.opt, 0, 2, f.reads, nullptr, *w);
-    live_regs.handed_over(); // the pooled SAM pass freed each real vector.
+    for (int i = 0; i < 2; ++i) CHECK(w->regs[i].a == nullptr); // freed by the pooled SAM pass.
     REQUIRE(w->alt_src != nullptr);
     for (int end = 0; end < 2; ++end) {
         REQUIRE(f.reads[end].n_bams == 1);
@@ -999,7 +996,7 @@ TEST_CASE("PE worker emission consumes adjacent snapshots and releases both pair
             if (f.sources[e].a && w->alt_src) mem_meth_project_capture(&f.sources[e], &w->alt_src[e]);
         }
         mem_pair_and_emit_cohort(f.opt, 34, 2, f.reads, nullptr, *w);
-        live_regs.handed_over(); // the shipped worker already freed each real vector.
+        for (int i = 0; i < 2; ++i) CHECK(w->regs[i].a == nullptr); // freed by the shipped worker.
         REQUIRE(f.reads[0].n_bams == 1);
         const auto *b = (bam1_t *)f.reads[0].bams[0];
         CHECK(b->core.pos == 0);
@@ -1032,14 +1029,16 @@ TEST_CASE("PE fused cohort growth restores adjacent source slice offsets") {
     w->opt = f.opt; w->meth_orig_bns = &f.ref.bns; w->meth_orig_pac = f.ref.pac.data();
     std::vector<uint8_t> original(2600, 1); w->meth_orig_ref_string = original.data();
     auto r = f.region(1, 0, 150);
-    mem_alnreg_v source{1, 1, &r, 19};
+    auto dropped = bwa_tests::capped_150(19);
+    mem_alnreg_v source{1, 1, &r, dropped.get()};
     mem_meth_project_capture(&source, &w->alt_src[0]);
     auto *saved = w->alt_src[0].a;
     // A null capture would make the growth checks below compare nothing.
     REQUIRE(saved != nullptr);
     // A live slot 1 too: rebasing alt_src one slot early would capture into it.
     auto r1 = f.region(1, 0, 150); r1.score = 149; // ALT, so capture keeps it; distinct bytes from r.
-    mem_alnreg_v source1{1, 1, &r1, 23};
+    auto dropped1 = bwa_tests::capped_150(23);
+    mem_alnreg_v source1{1, 1, &r1, dropped1.get()};
     mem_meth_project_capture(&source1, &w->alt_src[1]);
     auto *saved1 = w->alt_src[1].a;
     REQUIRE(saved1 != nullptr);
@@ -1066,10 +1065,10 @@ TEST_CASE("PE fused cohort growth restores adjacent source slice offsets") {
         CHECK(item.seqs == nullptr);
         // Stop before reading bytes through a snapshot growth may have dropped.
         REQUIRE(w->alt_src[0].a == saved);
-        CHECK(w->alt_src[0].capped_w == 19);
+        CHECK(bwa_tests::capped_entries(w->alt_src[0].capped) == bwa_tests::capped_entries_150(19));
         CHECK(memcmp(saved, &r, sizeof(r)) == 0);
         REQUIRE(w->alt_src[1].a == saved1);
-        CHECK(w->alt_src[1].capped_w == 23);
+        CHECK(bwa_tests::capped_entries(w->alt_src[1].capped) == bwa_tests::capped_entries_150(23));
         CHECK(memcmp(saved1, &r1, sizeof(r1)) == 0);
         for (int e = 2 * slice; e < 2 * slice + 2; ++e) {
             CHECK(w->alt_src[e].a == nullptr);
@@ -1445,7 +1444,8 @@ TEST_CASE("different shadow winner caps the real locus rather than the same arra
 TEST_CASE("snapshot scope cleanup releases captured regions during exception unwinding") {
     ProjectFixture f;
     auto r = f.region(1, 0, 150);
-    mem_alnreg_v source{1, 1, &r, 19}, snapshot{};
+    auto dropped = bwa_tests::capped_150(19);
+    mem_alnreg_v source{1, 1, &r, dropped.get()}, snapshot{};
     const auto capture_and_unwind = [&] {
         SnapshotGuard guard(snapshot);
         mem_meth_project_capture(&source, &snapshot);
@@ -1456,31 +1456,33 @@ TEST_CASE("snapshot scope cleanup releases captured regions during exception unw
     CHECK(snapshot.a == nullptr);
     CHECK(snapshot.n == 0);
     CHECK(snapshot.m == 0);
-    CHECK(snapshot.capped_w == 0);
+    CHECK(snapshot.capped == nullptr);
     mem_meth_project_release(&snapshot); // also cleans up a failed guard mutation.
 }
 
-TEST_CASE("capture owns all source candidates and capped weight, ALT-free capture stays empty") {
+TEST_CASE("capture owns all source candidates and dropped chains, ALT-free capture stays empty") {
     ProjectFixture f;
     auto source = std::vector<mem_alnreg_t>{f.region(1, 0, 150), f.region(0, 400, 145)};
-    mem_alnreg_v v{source.size(), source.size(), source.data(), 37}, snapshot{};
+    auto dropped = bwa_tests::capped_150(37);
+    mem_alnreg_v v{source.size(), source.size(), source.data(), dropped.get()}, snapshot{};
     SnapshotGuard snapshot_guard(snapshot);
     mem_meth_project_capture(&v, &snapshot);
     REQUIRE(snapshot.a != nullptr);
     CHECK(snapshot.a != v.a);
+    CHECK(snapshot.capped != v.capped);
     CHECK(snapshot.n == 2);
     CHECK(snapshot.m == 2);
-    CHECK(snapshot.capped_w == 37);
+    CHECK(bwa_tests::capped_entries(snapshot.capped) == bwa_tests::capped_entries_150(37));
     source[0].score = 1;
     CHECK(snapshot.a[0].score == 150);
     mem_meth_project_release(&snapshot);
     snapshot = {};
     source.erase(source.begin());
-    v = {source.size(), source.size(), source.data(), 37};
+    v = {source.size(), source.size(), source.data(), dropped.get()};
     mem_meth_project_capture(&v, &snapshot);
     CHECK(snapshot.a == nullptr);
     CHECK(snapshot.n == 0);
-    CHECK(snapshot.capped_w == 0);
+    CHECK(snapshot.capped == nullptr);
 }
 
 TEST_CASE("source extension precedes lifting and primary-only filtering") {
@@ -1815,7 +1817,8 @@ TEST_CASE("SHADOW suppresses OA and real trace while preserving primary filterin
 TEST_CASE("snapshot release clears slots for reuse and frees independent region copies") {
     ProjectFixture f;
     auto source = std::vector<mem_alnreg_t>{f.region(1, 0, 150), f.region(0, 400, 145)};
-    mem_alnreg_v src{source.size(), source.size(), source.data(), 37}, snapshot{};
+    auto dropped = bwa_tests::capped_150(37);
+    mem_alnreg_v src{source.size(), source.size(), source.data(), dropped.get()}, snapshot{};
     SnapshotGuard snapshot_guard(snapshot);
     for (int i = 0; i < 3; ++i) {
         mem_meth_project_capture(&src, &snapshot);
@@ -1824,10 +1827,10 @@ TEST_CASE("snapshot release clears slots for reuse and frees independent region 
         CHECK(snapshot.a == nullptr);
         CHECK(snapshot.n == 0);
         CHECK(snapshot.m == 0);
-        CHECK(snapshot.capped_w == 0);
+        CHECK(snapshot.capped == nullptr);
     }
     source.erase(source.begin());
-    src = {source.size(), source.size(), source.data(), 37};
+    src = {source.size(), source.size(), source.data(), dropped.get()};
     mem_meth_project_capture(&src, &snapshot);
     CHECK(snapshot.a == nullptr);
     mem_meth_project_release(&snapshot);
@@ -1847,7 +1850,8 @@ TEST_CASE("worker source slots allocate only for effective projection-blind and 
             REQUIRE(w->alt_src != nullptr);
             for (int i = 0; i < 3; ++i) CHECK(w->alt_src[i].a == nullptr);
             auto r = f.region(1, 0, 150);
-            mem_alnreg_v source{1, 1, &r, 19};
+            auto dropped = bwa_tests::capped_150(19);
+            mem_alnreg_v source{1, 1, &r, dropped.get()};
             mem_meth_project_capture(&source, &w->alt_src[2]);
             REQUIRE(w->alt_src[2].a != nullptr);
         } else CHECK(w->alt_src == nullptr);
@@ -1874,7 +1878,12 @@ TEST_CASE("kernel capture retains original candidates after dedup stamping and b
         seeds[1].rbeg = 400; seeds[1].len = seeds[1].score = 75;
         mem_chain_v chains{};
         chains.n = chains.m = 2;
-        chains.capped_w = 37;
+        // One dropped chain whose seeds cover the whole read. It overlaps every region, so the
+        // kernel lists it unmeasured.
+        mem_dropped_t *d = (mem_dropped_t *) malloc(sizeof(mem_dropped_t));
+        REQUIRE(d != nullptr);
+        *d = {37, 0, 150, 1, 400, 550};
+        chains.dropped = {1, 1, d};
         chains.a = (mem_chain_t *) calloc(2, sizeof(mem_chain_t));
         REQUIRE(chains.a != nullptr);
         for (int i = 0; i < 2; ++i) {
@@ -1892,13 +1901,17 @@ TEST_CASE("kernel capture retains original candidates after dedup stamping and b
         REQUIRE(w->alt_src != nullptr);
         REQUIRE(w->alt_src[0].a != nullptr);
         REQUIRE(w->alt_src[0].n == 2);
-        CHECK(w->alt_src[0].capped_w == 37);
+        const auto unmeasured = bwa_tests::capped_entries(bwa_tests::CappedList({{37, 0, 0}}).get());
+        CHECK(bwa_tests::capped_entries(w->alt_src[0].capped) == unmeasured);
         CHECK(w->alt_src[0].a[0].rid == 1);
         CHECK(w->alt_src[0].a[0].rb == 1000);
         CHECK((int) w->alt_src[0].a[0].is_alt == 1);
         CHECK(w->alt_src[0].a[0].score == 150);
         CHECK(w->alt_src[0].a[1].rid == 0);
         CHECK(w->alt_src[0].a[1].score == 145);
+        CHECK(chains.dropped.a == nullptr);
+        CHECK(bwa_tests::capped_entries(w->regs[0].capped) == unmeasured);
+        CHECK(w->regs[0].capped != w->alt_src[0].capped);
         REQUIRE(w->regs[0].n == 2);
         CHECK(w->regs[0].a[0].rid == 0);
         CHECK(w->regs[0].a[0].rb == 0);
@@ -1964,11 +1977,115 @@ TEST_CASE("inactive trace stays silent for shadow projection and resource accoun
     CHECK(capture.text().empty());
 }
 
-TEST_CASE("independent selection carries the source capped weight") {
+TEST_CASE("independent selection charges a dropped chain only on its part of the read") {
+    ProjectFixture f;
+    // alt1 and the primary under it match the all-C read on its first 100 bases only, so
+    // the region stays on [0, 100): mirror-free extension cannot grow it over the rest.
+    for (int p = 100; p < 150; ++p) f.base(p, 'A'), f.base(1000 + p, 'A');
+    auto source = std::vector<mem_alnreg_t>{f.region(1, 0, 100, 0, 100)};
+    auto real = f.real(source);
+    REQUIRE(f.shadow(source).size() == 1);
+    REQUIRE(f.shadow(source)[0].qe == 100);
+    const int alone = f.caps(source, real)[0];
+    REQUIRE(alone == 60);
+    CHECK(f.caps(source, real, bwa_tests::CappedList({{50, 100, 150}, {99, 90, 150}}))[0] == alone);
+    // On its own bases: sub 99, (int)(6.02 * (100 - 99) * (3 / ln 100)^2 + .499) = 3.
+    CHECK(f.caps(source, real, bwa_tests::CappedList({{50, 100, 150}, {99, 0, 100}}))[0] == 3);
+}
+
+TEST_CASE("PE source shadow charges a dropped chain only on its part of the read") {
+    ProjectPairFixture f;
+    for (int p = 100; p < 150; ++p) f.base(p, 'A'), f.base(1000 + p, 'A');
+    f.source[0] = {f.region(1, 0, 100, 0, 100)};
+    f.source[1] = {f.region(0, 300, 150)};
+    bwa_tests::CappedList other({{99, 100, 150}}), same({{99, 0, 100}});
+    for (auto *dropped : {&other, &same}) {
+        f.setup();
+        f.sources[0].capped = dropped->get();
+        const auto b = f.resolve();
+        REQUIRE(b.on == 1);
+        REQUIRE(b.a[0].n == 1);
+        REQUIRE(b.a[0].a[0].qe == 100);
+        CHECK(b.a[0].a[0].sub == (dropped == &same ? 99 : 0));
+    }
+}
+
+TEST_CASE("PE source shadow charges the ALT-free end its dropped chain") {
+    ProjectPairFixture f;
+    f.source[0] = {f.region(1, 0, 150)};
+    f.source[1] = {f.region(0, 300, 150)};
+    f.setup();
+    REQUIRE(f.sources[1].a == nullptr);
+    auto dropped = bwa_tests::capped_150(99);
+    f.regs[1].capped = dropped.get();
+    const auto b = f.resolve();
+    REQUIRE(b.on == 1);
+    REQUIRE(b.a[1].n == 1);
+    CHECK(b.a[1].a[0].sub == 99);
+}
+
+// Without --alt-project, the conversion-blind shadow repeats the decision on the read's own
+// regions, so it must charge them the same dropped chains. Real: 100 at primary:0 and 80 at
+// primary:300, whose mismatches are three mirror Ts (:320, :340, :360) and an A (:380), so the
+// shadow reprices it to 95. The dropped chain then decides the shadow's runner-up.
+TEST_CASE("the ordinary conversion-blind shadow charges dropped chains, SE and PE") {
+    auto reference = [](ProjectFixture &f) {
+        f.base(75, 'C');                // the fixture's own mirror T
+        for (int p : {320, 340, 360}) f.base(p, 'T');
+        f.base(380, 'A');
+        for (int p = 100; p < 150; ++p) f.base(p, 'A'), f.base(300 + p, 'A');
+        f.opt->alt_lift = nullptr;
+    };
+    auto regions = [](ProjectFixture &f) {
+        return std::vector<mem_alnreg_t>{f.region(0, 0, 100, 0, 100), f.region(0, 300, 80, 0, 100)};
+    };
+    bwa_tests::CappedList other({{99, 100, 150}}), same({{99, 0, 100}});
+    SUBCASE("SE") {
+        ProjectFixture f;
+        reference(f);
+        auto emitted = [&](mem_capped_t *dropped) {
+            auto regs = regions(f);
+            mem_alnreg_v v{regs.size(), regs.size(), regs.data(), dropped};
+            mem_mark_primary_se(f.opt, (int) v.n, v.a, 17);
+            // The real regions are not charged, so only the shadow's charge can lower MAPQ.
+            mem_reg2sam(f.opt, &f.ref.bns, f.ref.pac.data(), &f.read, &v, 0, nullptr, nullptr, 17);
+            REQUIRE(f.read.n_bams == 1);
+            const auto *b = (bam1_t *) f.read.bams[0];
+            CHECK(b->core.pos == 0);
+            const int q = b->core.qual;
+            f.clear_records();
+            return q;
+        };
+        const int alone = emitted(nullptr);
+        CHECK(emitted(other.get()) == alone);
+        // sub 95: (int)(6.02 * 5 * (3 / ln 100)^2 + .499) = 13, less (int)(4.343 ln 2 + .499) = 3
+        // for the one runner-up this close. sub 99: 3, less the same 3.
+        CHECK(alone == 10);
+        CHECK(emitted(same.get()) == 0);
+    }
+    SUBCASE("PE") {
+        ProjectPairFixture f;
+        reference(f);
+        f.source[0] = regions(f);
+        f.source[1] = {f.region(0, 600, 150)};
+        for (auto *dropped : {&other, &same}) {
+            f.setup();
+            REQUIRE(f.sources[0].a == nullptr);
+            f.regs[0].capped = dropped->get();
+            const auto b = f.resolve();
+            REQUIRE(b.on == 1);
+            REQUIRE(b.a[0].n == 2);
+            REQUIRE(b.a[0].a[0].rb == 0);
+            CHECK(b.a[0].a[0].sub == (dropped == &same ? 99 : 95));
+        }
+    }
+}
+
+TEST_CASE("independent selection carries the source dropped chain") {
     ProjectFixture f;
     auto source = std::vector<mem_alnreg_t>{f.region(1, 0, 150)};
     auto real = f.real(source);
-    auto cap = f.caps(source, real, 149);
+    auto cap = f.caps(source, real, bwa_tests::capped_150(149));
     // score 150, source seeded sub 149, identity 1, (3/ln150)^2=.35847:
     // round(6.02*1*.35847) = 2. Real source-free MAPQ is 60.
     CHECK(cap[0] == 2);
@@ -2049,7 +2166,8 @@ TEST_CASE("cohort growth preserves live source slots and fused slices restore so
     std::vector<uint8_t> original(2600, 1);
     w->meth_orig_ref_string = original.data();
     auto r = f.region(1, 0, 150);
-    mem_alnreg_v source{1, 1, &r, 19};
+    auto dropped = bwa_tests::capped_150(19);
+    mem_alnreg_v source{1, 1, &r, dropped.get()};
     mem_meth_project_capture(&source, &w->alt_src[0]);
     const auto saved = w->alt_src[0];
     // A null capture would make the growth checks below compare nothing.
@@ -2087,7 +2205,7 @@ TEST_CASE("cohort growth preserves live source slots and fused slices restore so
         CHECK(item.seqs == nullptr);
         // Growth must keep both live slots; stop before reading bytes through a lost pointer.
         REQUIRE(w->alt_src[0].a == saved.a);
-        CHECK(w->alt_src[0].capped_w == 19);
+        CHECK(bwa_tests::capped_entries(w->alt_src[0].capped) == bwa_tests::capped_entries_150(19));
         CHECK(memcmp(w->alt_src[0].a, &r, sizeof(r)) == 0);
         REQUIRE(w->regs[0].a != nullptr);
         REQUIRE(w->regs[0].n == 1);
