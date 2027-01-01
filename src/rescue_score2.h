@@ -4,7 +4,8 @@
  * same matrix is filled by antidiagonals, where no cell depends on another of its vector, and only
  * the row maxima are kept, which ksw_u8's b[] rule turns into score2 as each row completes. The
  * query is padded to 16 columns that score 0 as in ksw_u8: a score carried through them reaches the
- * maxima of later rows. SSE4.1 is the x86 floor, so this needs no tier dispatch.
+ * maxima of later rows. Only aarch64 rescues call it: it is
+ * not timed on x86, where only its unit test runs it (SSE4.1 is the x86 floor, so no tier dispatch).
  * Overview and gates: docs/src/developer-guide/rescue-banding.md. */
 #ifndef BWA_MEM3_RESCUE_SCORE2_H
 #define BWA_MEM3_RESCUE_SCORE2_H

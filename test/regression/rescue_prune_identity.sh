@@ -462,6 +462,8 @@ if [ "$floor" = neon ]; then
         tandem_note="${tandem_note:-}; $f=$v"
         [ "${v:-0}" -gt 0 ] || fail "no overlapping window took the $f path on the tandem fixture"
     done
+else
+    echo "SKIP: tandem linked / linked_qe counters: aarch64 only (SIMD floor $floor); the output was still compared"
 fi
 MEM_OPTS=() FQS=(r1.fq r2.fq) REF=ref.fa
 
@@ -578,7 +580,7 @@ fi
 
 # Other scorings (rescue_prune_params) and --meth, each against the reference at the same options.
 # -B 6 (K = 7), -x intractg (K = 8, the tail offset 16 - 7 = 9) and -O 8 -E 2 (the per-diagonal
-# charge c = 2, where a single-hit diagonal weighs a - c < 0) the SIMD filters take, so they prune
+# charge c = 2 and the per-gap charge g = 4, so a diagonal with up to 4 hits weighs -c) the SIMD filters take, so they prune
 # and narrow wherever those run, and bands planned at them must hold (a leg with every bandable
 # hull banded); -B 3 the lemma refuses, so it prunes nowhere. The band kernels take all four, so
 # each must band pass 1 (rescue_band_runs). The --meth legs read the same pairs as bisulfite reads

@@ -783,8 +783,8 @@ TEST_CASE("rescue prune: the SIMD filter decides exactly as the scalar filters"
     // The SIMD filters take the threshold at run time: every other job at 19, the rest at 5, 10 and 32
     // in rotation (the tail slack ub - minsc - 2 and the mw threshold move with it).
     const int other_minsc[3] = {5, 10, 32};
-    // And the bound weights, every fourth job: -O 8 -E 2 (c = 2, so a single-hit diagonal weighs
-    // a - c < 0), -A 2 -B 8 -O 12 -E 2 (a = 2) and -x intractg (the tail offset 12), at -k 19.
+    // And the bound weights, every fourth job: -O 8 -E 2 (c = 2, g = 4, so a diagonal with up to
+    // 4 hits weighs -c), -A 2 -B 8 -O 12 -E 2 (a = 2) and -x intractg (the tail offset 12), at -k 19.
     const rescue_prune_params weighted[3] = {rescue_prune_params::from(1, 4, 8, 2, 8, 2, kSimdMinsc),
                                              rescue_prune_params::from(2, 8, 12, 2, 12, 2, 2 * kSimdMinsc),
                                              rescue_prune_params::from(1, 9, 16, 1, 16, 1, kSimdMinsc)};

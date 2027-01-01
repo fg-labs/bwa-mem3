@@ -503,9 +503,9 @@ static inline uint64_t rescue_prune_memo_hits()
  * identical at every value:
  *   aarch64 (Graviton 4): best of {400, 1000, 3000, 10^4, 10^9} at minsc 19 is 1000. Re-swept on an
  *   Apple M4 Max after the later rescue levers (hg38, CPU cycles, interleaved, 1500 vs 1000):
- *   2 x 250 bp, 150 k pairs, -t 8 -7.8 % (8 of 8 reps); 2 x 148 bp, 500 k pairs, -t 8 -0.1 % (8 of
- *   10); 2 x 75 bp and 1.5 M pairs of 148 bp at -t 16 inside the run spread; 2000 no better than
- *   1500. x86 and a TAPS run were not re-swept.
+ *   simulated 2 x 250 bp, 150 k pairs, -t 8, about -7 % (8 of 8 reps); real 2 x 148 bp, 500 k pairs,
+ *   -t 8, under -1 % (8 of 10); 2 x 75 bp and 1.5 M pairs of 148 bp at -t 16 inside the run spread; 2000 no better than
+ *   1500. Graviton 4, x86 and a TAPS run were not re-swept.
  *   x86 AVX2, with lazy score2 (round 1 at the ungapped floor, which makes a banded parent much
  *   cheaper than when 400 was chosen there): Zen 3 400 / 1000 / 2000 CPU 730.1 / 676.3 / 680.0 s
  *   (-7.4 % at 1000); Zen 4 forced to AVX2 415.5 / 397.1 / 395.9 s (-4.4 %); full-window jobs
@@ -515,8 +515,8 @@ static inline uint64_t rescue_prune_memo_hits()
  *   rescue_band_cost_pct_default) the same host takes 383.3 s.
  * --meth: a pruning run on converted copies (EM-seq) does not band its pruned windows by default
  * (rescue_band_meth_on), so it takes 400 (Graviton 4, EM-seq panel 5 M pairs, wall, 400 vs 1000:
- * genomic -3.3 %, collapsed -B 4 flat); a relation run (TAPS) bands them and takes 1000 (Graviton
- * 4, TAPS 1 M pairs, wall, 400 vs 1000: neutral +2.6 %, genomic +2.7 %, 10 reps, p < 1e-4). The
+ * genomic -3.3 %, collapsed -B 4 flat); a relation run (TAPS) bands them and takes the
+ * banded gate (Graviton 4, TAPS 1 M pairs, wall, 400 vs 1000: neutral +2.6 %, genomic +2.7 %, 10 reps, p < 1e-4). The
  * 16-bit pruning figures (Graviton 4, prune on vs off, -t 16, 5M-pair WGS slice / 5M-pair WES slice: -A 2 -10.0 /
  * -14.9 %, -A 3 -B 12 -O 18 -E 3 -9.3 / -13.3 %, every job 16-bit) are whole runs at 1000. */
 static inline int rescue_prune_max_hits_default(bool pass0_banded, bool meth)

@@ -31,7 +31,7 @@
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
 | `BWA3_RESCUE_BAND_SINGLE` | `1` | `src/rescue_band.cpp` | aarch64: run a declined hull or an N-free FULL window as one band on the band kernel (0: kswv) |
-| `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
+| `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor (no DP where one diagonal reaches it), score2 where emit reads it; aarch64: one-band parents too, with overlapping windows sharing rows (0: all off) |
 | `BWA3_RESCUE_LAZY_INLINE` | `1` | `src/bwamem_pair.cpp` | lazy score2: compute a pending score2 where emit first reads it (0: snapshot the pair and redo it at the end of the chunk) |
 | `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each on its own instead of as one kswv lane group (0: always kswv) |
 | `BWA3_RESCUE_BAND_P1` | `2` | `src/rescue_band.cpp` | pass-1 banding: 0 none, 1 banded parents only, 2 every eligible 8-bit job |

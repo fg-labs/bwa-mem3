@@ -264,10 +264,10 @@ static bool rb_stats_on()
 namespace {
 struct rb_global_stats {
     std::atomic<uint64_t> parents{0}, bands1{0}, bands2{0}, r2_band{0}, r2_kswv{0}, single{0};
-    std::atomic<uint64_t> cells_req{0}, cells_pad{0}, hull_cells{0}, groups{0}, planned_no{0}, comp_cap{0}, tight{0}, lazy{0};
+    std::atomic<uint64_t> cells_req{0}, cells_pad{0}, hull_cells{0}, groups{0}, planned_no{0}, comp_cap{0}, tight{0}, lazy{0}, walked{0};
     std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0}, groups512{0};
 #if RB_SINGLE
-    std::atomic<uint64_t> single_dec{0}, single_full{0}, linked{0}, linked_qe{0};
+    std::atomic<uint64_t> single_dec{0}, single_full{0}, linked{0}, linked_qe{0}, deferred{0};
 #endif
     ~rb_global_stats()
     {
@@ -276,9 +276,9 @@ struct rb_global_stats {
                         "bands_r1=%llu single_band=%llu round2_banded=%llu round2_kswv=%llu bands_r2=%llu "
                         "groups=%llu cells_req=%llu cells_padded=%llu hull_cells_replaced=%llu "
                         "pass1_banded=%llu pass1_kswv=%llu pass1_guard_fallback=%llu pass1_cells_padded=%llu "
-                        "pass1_width_pad=%llu lazy_floor_planned=%llu groups512=%llu"
+                        "pass1_width_pad=%llu lazy_floor_planned=%llu walked=%llu groups512=%llu"
 #if RB_SINGLE
-                        " single_declined=%llu single_full=%llu linked=%llu linked_qe=%llu"
+                        " single_declined=%llu single_full=%llu linked=%llu linked_qe=%llu deferred=%llu"
 #endif
                         "\n",
                 (unsigned long long)parents, (unsigned long long)tight, (unsigned long long)planned_no,
@@ -288,10 +288,10 @@ struct rb_global_stats {
                 (unsigned long long)cells_pad, (unsigned long long)hull_cells,
                 (unsigned long long)p1_band, (unsigned long long)p1_kswv, (unsigned long long)p1_guard,
                 (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy,
-                (unsigned long long)groups512
+                (unsigned long long)walked, (unsigned long long)groups512
 #if RB_SINGLE
                 , (unsigned long long)single_dec, (unsigned long long)single_full, (unsigned long long)linked,
-                (unsigned long long)linked_qe
+                (unsigned long long)linked_qe, (unsigned long long)deferred
 #endif
                 );
     }
@@ -986,10 +986,11 @@ void RescueBandBatch::reset()
         g_rb_stats.p1_band += stats_.p1_band; g_rb_stats.p1_kswv += stats_.p1_kswv;
         g_rb_stats.p1_guard += stats_.p1_guard;
         g_rb_stats.p1_cells_pad += stats_.p1_cells_pad; g_rb_stats.p1_wpad += stats_.p1_wpad;
-        g_rb_stats.groups512 += stats_.groups512;
+        g_rb_stats.groups512 += stats_.groups512; g_rb_stats.walked += stats_.walked;
 #if RB_SINGLE
         g_rb_stats.single_dec += stats_.single_dec; g_rb_stats.single_full += stats_.single_full;
         g_rb_stats.linked += stats_.linked; g_rb_stats.linked_qe += stats_.linked_qe;
+        g_rb_stats.deferred += stats_.deferred;
 #endif
         stats_ = rescue_band_stats();
     }
@@ -1999,7 +2000,11 @@ void RescueBandBatch::run_jobs(bool pass1)
                     for (int r = 0; r < J.nrows; r++) keep_.push_back(w.R[(size_t)r * RB_L + l]);
                 }
                 /* the second band of such a parent holds only the rows that give its qe (merge_windows) */
-                if (recs_[p.rec].defer_s2 && (g8 > minsc || p.round == 2)) { p.s2 = RB_SCORE2_PENDING; p.te2 = -1; continue; }
+                if (recs_[p.rec].defer_s2 && (g8 > minsc || p.round == 2)) {
+                    p.s2 = RB_SCORE2_PENDING; p.te2 = -1;
+                    stats_.deferred += p.round != 2;
+                    continue;
+                }
 #endif
                 if (g8 >= minsc) rb_score2_vec(Rl, J.nrows, J.r0, sc_.zone(g8), te, minsc, &p.s2, &p.te2);
                 else p.s2 = p.te2 = -1;
@@ -2113,6 +2118,7 @@ void RescueBandBatch::run_pass0(const SeqPair *pairs, int nb, const uint8_t *seq
             write(p);
             aln[p.regid].tb = rec.qb + rec.d;
             aln[p.regid].qb = rec.qb;
+            stats_.walked++;
             continue;
         }
         if (p.lazy) {

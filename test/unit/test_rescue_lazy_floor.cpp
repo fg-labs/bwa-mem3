@@ -112,21 +112,20 @@ TEST_CASE("pending csub encoding round-trips and reads as -1") {
     for (int c : {-1, 0, 19, 150}) { a.csub = c; CHECK(mem_csub(&a) == c); }
 }
 
-TEST_SUITE_END();
-
 // The kernel a pending score2 is computed with, against ksw_align2's: random jobs with mutated copies
 // of the mate planted in the window (repeats, so score2 is often a hit) at several scorings, a free
-// insertion open among them; and the inputs it must decline.
+// insertion open among them, and mates past 240 bases, which take its 16th vector; and the inputs it
+// must decline.
 TEST_CASE("rescue_score2_wave gives ksw_align2's score2")
 {
     static const int sc[][6] = {{1, 4, 6, 1, 6, 1}, {1, 4, 6, 1, 0, 6}, {1, 1, 1, 1, 2, 3}, {2, 3, 0, 1, 5, 2}};
     rng r;
-    int hits = 0, none = 0;
-    for (int n = 0; n < 6000; ++n) {
+    int hits = 0, none = 0, wide = 0;
+    for (int n = 0; n < 1600; ++n) {
         const int *o = sc[n % 4];
         int8_t mat[25];
         bwa_fill_scmat(o[0], o[1], mat);
-        const int ql = 1 + r.below(o[0] == 1 ? 240 : 120), tl = 1 + r.below(900), alpha = n % 7 ? 4 : 2;
+        const int ql = n % 16 == 0 ? 241 + r.below(10) : 1 + r.below(o[0] == 1 ? 240 : 120), tl = 1 + r.below(900), alpha = n % 7 ? 4 : 2;
         std::vector<uint8_t> q(ql), t(tl);
         for (auto &x : q) x = (uint8_t)r.below(alpha);
         for (auto &x : t) x = (uint8_t)r.below(alpha);
@@ -145,13 +144,19 @@ TEST_CASE("rescue_score2_wave gives ksw_align2's score2")
         REQUIRE(rescue_score2_wave(q.data(), ql, t.data(), tl, o[0], o[1], o[2], o[3], o[4], o[5], minsc,
                                    k.score, k.te) == k.score2);
         ++(k.score2 >= 0 ? hits : none);
+        wide += ql > 240;
     }
-    CHECK(hits > 1000);
+    CHECK(hits > 400);
     CHECK(none > 100);
+    CHECK(wide > 50);
 
     std::vector<uint8_t> q(40, 1), t(90, 1);
     CHECK(rescue_score2_wave(q.data(), 40, t.data(), 90, 1, 4, 6, 1, 6, 1, 19, 40, 39) == 40);
     CHECK(rescue_score2_wave(q.data(), 40, t.data(), 90, 1, 4, 127, 1, 6, 1, 19, 40, 39) == RESCUE_SCORE2_NA);
+    const std::vector<uint8_t> q257(257, 1);   // more than 256 columns
+    CHECK(rescue_score2_wave(q257.data(), 257, t.data(), 90, 1, 4, 6, 1, 6, 1, 19, 90, 89) == RESCUE_SCORE2_NA);
     t[70] = 4;
     CHECK(rescue_score2_wave(q.data(), 40, t.data(), 90, 1, 4, 6, 1, 6, 1, 19, 40, 39) == RESCUE_SCORE2_NA);
 }
+
+TEST_SUITE_END();

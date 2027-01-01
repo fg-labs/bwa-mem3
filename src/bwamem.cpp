@@ -1310,7 +1310,7 @@ static inline uint64_t dedup_sc64_word(const dedup_sc64_plan_t &pl, const mem_al
  * u8vec holder). Return NULL only on allocation failure, leaving the existing
  * buffer intact; the caller then takes the in-place path. Also used by the
  * primary-marking sorts' words (primary_scratch), which live in
- * mem_mark_primary_se, never while a dedup sort holds data here. */
+ * mem_mark_primary_se, and by the settled-list index's (settled_ix_append_by_re), never while a dedup sort holds data here. */
 static inline void *dedup_pair_buf(size_t want)
 {
     static thread_local u8vec_scratch_t pairs;
@@ -7717,10 +7717,9 @@ void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, c
     if (clip3) { kputw_u(clip3, xs); kputc_u('S', xs); }
     kputc_u(',', xs); kputw_u(NM & 0x3fffff, xs); /* as mem_aln_t's 22-bit NM field held it */
     if (opt->flag & MEM_F_XB) {
-        /* mem_reg2aln's MAPQ, and its read of the region's csub for `sub`: under -u a
-         * pending csub read here is noted, as it was through mem_reg2aln. */
+        /* mem_reg2aln's MAPQ, and no read of csub for `sub`, which an entry does not print:
+         * the MAPQ notes a pending csub where it depends on it. */
         const int mapq = ar->secondary < 0 ? mem_approx_mapq_se(opt, ar) : 0;
-        (void)mem_csub(ar);
         kputc_u(',', xs); kputw_u(ar->score, xs);
         kputc_u(',', xs); kputw_u(mapq, xs);
     }

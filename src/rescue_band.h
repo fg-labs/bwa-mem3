@@ -156,11 +156,13 @@ struct rb_comp { int ub, i0, dlo, dhi, dmaxhit; };
 /* A band job in parent (hull-window) coordinates: rows [r0, r1], diagonals [dlo, dhi] (d = r - j). */
 struct rb_band { int32_t r0, r1, dlo, dhi, ub; };
 
-/* score2 of a banded pass-0 result whose second-best score was left to the caller (a lazy parent,
- * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1.
- * The caller computes it with ksw_align2's forward pass (mem_pe_lazy_s2_scalar,
- * mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2. It does at every gap
- * open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops stop on H as stored
+/* score2 of a banded pass-0 result whose second-best score was left to the caller (under
+ * RescueBandBatch::set_lazy: a lazy parent, or a one-band parent, linked windows included): never a
+ * value kswv reports (-1 or a score >= minsc). te2 is -1. The caller computes it where it is read
+ * (mem_pe_lazy_s2_scalar): on aarch64 with rescue_score2_wave (rescue_score2.h), which fills the full
+ * matrix by antidiagonals, without a lazy-F loop, and checks the banded score and te; on x86, and where
+ * that returns RESCUE_SCORE2_NA, with ksw_align2's forward pass, which checks qe too. Both must give
+ * kswv's score2. ksw_align2 does at every gap open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops stop on H as stored
  * before the carried F raises it (#883); before that fix they could stop early at o_ins 0 and miss
  * an insertion across a stripe boundary, so lazy score2 was kept off there (#868) until #887. */
 enum { RB_SCORE2_PENDING = -2 };
@@ -223,10 +225,12 @@ struct rescue_band_stats {
      * over lanes of the group's width minus the lane's own (rb_group_key). */
     uint64_t p1_cells_pad = 0, p1_wpad = 0;
     uint64_t lazy = 0;   // parents whose T1 was raised to the ungapped floor (set_lazy), before any decline
+    uint64_t walked = 0;   // parents settled from the ungapped floor: no band in pass 0, no pass-1 job
     uint64_t groups512 = 0;   // lane groups (either pass) run on the 64-lane AVX-512BW kernel
 #if RB_SINGLE
     uint64_t single_dec = 0, single_full = 0;   // one-band parents: declined hulls, N-free FULL windows
     uint64_t linked = 0, linked_qe = 0;   // windows link_windows shortened, and those given a second band
+    uint64_t deferred = 0;   // one-band parents whose score2 was left pending
 #endif
 };
 
@@ -264,7 +268,7 @@ public:
      * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
      * window) and q (the oriented mate) and the symmetric scoring (not --meth). A parent run as one
      * band (set_single) has no floor and keeps its band, but its score2 is left pending too when its
-     * score exceeds minsc, so set this before plan_full() as well. */
+     * score exceeds minsc (or equals it, in a window link_windows shortened), so set this before plan_full() as well. */
     void set_lazy(bool on) { lazy_ = on; }
     /* One-band routing (rescue_band_single_on; set before plan() / plan_full(), kept across reset()):
      * plan() then runs a hull it declines past its hard checks as one band of every hull cell, and

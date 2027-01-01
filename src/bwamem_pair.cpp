@@ -3594,8 +3594,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
 #if RB_SINGLE
         /* One-band routing (rescue_band_single_on, NEON only): plain runs only. */
         band.set_single(rescue_band_single_on() && !opt->meth_mode);
-        band.set_lazy(lazy_s2);   // plan_full() reads it too
 #endif
+        band.set_lazy(lazy_s2);   // for plan() and plan_full()
     }
     const int run_max_hits = run.max_hits;
     const int run_probe_hits = run.probe_hits;
@@ -3831,7 +3831,6 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                  * pruning); mem_sam_pe_batch runs them with the pair's group matrix. */
                 if (kind == RESCUE_PRUNE_B2 && (xtra & KSW_XBYTE) && reuse < 0 && band_parents) {
                     RescueBandBatch &band = matesw_band(mmc, tid);
-                    band.set_lazy(lazy_s2);
                     band.plan(view, pp, (int)(re - rb), l_ms, hb, he, ref, oq.data());
                 }
 #if RB_SINGLE
@@ -4287,7 +4286,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 b.meth_hypothesis = meth_won_hyp < 0 ? -1 : (int8_t)((mate_meth_ot ^ (b.rb >= l_pac)) & 1);
                 b.meth_strand_hyp = meth_won_hyp < 0 ? -1 : (int8_t)(mate_meth_ot & 1);
                 b.score = aln.score;
-                /* A pending score2 (a lazy banded parent, RB_SCORE2_PENDING) is computed where
+                /* A pending score2 (a lazy or one-band parent, RB_SCORE2_PENDING) is computed where
                  * emit reads it: mem_csub / mem_pe_lazy_flush. */
                 if (aln.score2 == RB_SCORE2_PENDING) {
                     xassert(index >= 0, "pending rescue score2 on a scalar rescue job");
