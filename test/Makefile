@@ -139,8 +139,20 @@ UNIT_DIR        := unit
 # even on the `sse41` matrix row) and GCC only has -mno-<feat> to
 # disable, not -m<arch-only>. Stripping + re-adding the parent's
 # arch flags gives the test build the same ISA surface libbwa.a saw.
+# A CXXFLAGS from the environment keeps them: it must be the one libbwa.a was
+# built with, as the file below records only the arch flags for use here.
+#
+# A standalone `make -C test` reads them from the file written with libbwa.a. If
+# there is none, the defaults above stand.
+LIB_FLAGS_FILE := ../libbwa.a.flags
+ifeq ($(ARCH_FLAGS_FROM_PARENT),)
+    ARCH_FLAGS_FROM_PARENT := $(shell sed -n 1p $(LIB_FLAGS_FILE) 2>/dev/null)
+endif
 ifneq ($(ARCH_FLAGS_FROM_PARENT),)
-    CXXFLAGS := $(filter-out -march=native -mtune=native,$(CXXFLAGS)) $(ARCH_FLAGS_FROM_PARENT)
+    ifeq ($(origin CXXFLAGS),file)
+        CXXFLAGS := $(filter-out -march=native -mtune=native,$(CXXFLAGS))
+    endif
+    CXXFLAGS += $(ARCH_FLAGS_FROM_PARENT)
 endif
 
 # EXTRA_CXXFLAGS: the parent's extra C++ flags (`make EXTRA_CXXFLAGS=...` on the
@@ -352,12 +364,11 @@ $(LOCAL_EXE): %: %.o
 xeonbsw: $(INTEGRATION_DIR)/main_banded.o
 
 # Build test-local copies of packed_text.cpp / system.cpp into test/
-# rather than ../src/. The parent build's CXXFLAGS (`-O3 -fpermissive`,
-# `-DSAIS=1`, `-DLIBSAIS_OPENMP`) differ from this Makefile's
-# (`-O2 -fopenmp -mtune=native -march=native`, `-DENABLE_PREFETCH`),
-# and writing back into ../src/*.o would silently overwrite parent build
-# artifacts with a different ABI/flag set — `ar rcs libbwa.a ...` would
-# then archive the test-flagged objects on the next parent rebuild.
+# rather than ../src/. The parent build's flags differ from this Makefile's
+# in optimization level, language standard and defines, and writing back into
+# ../src/*.o would silently overwrite parent build artifacts with a different
+# ABI/flag set — `ar rcs libbwa.a ...` would then archive the test-flagged
+# objects on the next parent rebuild.
 # They still link ../libbwa.a through $(LIBS) (packed_text.cpp calls
 # err_fatal, which lives there), hence the $(EXE) rule above.
 packed_text_test: packed_text_test.o packed_text_lib.o
@@ -383,15 +394,17 @@ $(INTEGRATION_DIR)/%.o: $(INTEGRATION_DIR)/%.cpp
 # zlib-ng the unit binary links, and no object prerequisite changes when it
 # flips, so without it a switched build would keep the old link. It is keyed
 # on those knobs only, not on the whole flag text, because this directory is
-# built both by the parent's test-binaries (with its arch flags) and
-# standalone by test/run_unit_tests.sh (without them); a full-text key would
-# rebuild every object between the two. PARENT_FLAGS is a checksum of the
-# parent's .build-flags, so a library rebuilt with other flags (the arch flags
+# built both by the parent's test-binaries and standalone by
+# test/run_unit_tests.sh, whose other flags can differ; a full-text key would
+# rebuild every object between the two. LIB_FLAGS is a checksum of the flags
+# libbwa.a was built with, so a library rebuilt with other flags (the arch flags
 # set SIMD_WIDTH8/16, which size test buffers) rebuilds the test objects too. It
 # keys on the text, not the mtime: flags switched and restored with no make here in
-# between rebuild nothing. It follows the library's flags, not those of the objects:
-# a standalone make rebuilds them with this file's defaults (-march=native on x86),
-# and a later test-binaries with the library's flags unchanged keeps them.
+# between rebuild nothing. Both kinds of build take the library's arch flags, so
+# either can use the other's objects. This Makefile does not take EXTRA_CXXFLAGS or,
+# on ARM, ARM_CPU, ARM_TUNE and ARM_CACHE_LINE from the library: give them to a
+# standalone make as well, from its first build. The stamp does not follow the ones
+# given here.
 #
 # Written at parse time rather than by a FORCE recipe, so the stamp is a plain
 # file to make: a dry run (`make -n`, which test/regression/make_test_relink.sh
@@ -400,7 +413,7 @@ $(INTEGRATION_DIR)/%.o: $(INTEGRATION_DIR)/%.cpp
 # quotes), and the write goes through a per-process temp file and mv, so
 # concurrent makes cannot leave a torn stamp.
 TEST_FLAGS_STAMP := .test-build-flags
-TEST_FLAGS_SIG := COVERAGE=$(COVERAGE)|COVERAGE_OPT=$(if $(COVERAGE),$(COVERAGE_OPT))|ASAN=$(strip $(ASAN))|ZLIBNG_USE_VENDORED=$(ZLIBNG_USE_VENDORED)|PARENT_FLAGS=$(shell cksum 2>/dev/null < ../.build-flags)
+TEST_FLAGS_SIG := COVERAGE=$(COVERAGE)|COVERAGE_OPT=$(if $(COVERAGE),$(COVERAGE_OPT))|ASAN=$(strip $(ASAN))|ZLIBNG_USE_VENDORED=$(ZLIBNG_USE_VENDORED)|LIB_FLAGS=$(shell cksum 2>/dev/null < $(LIB_FLAGS_FILE))
 ifneq ($(shell cat $(TEST_FLAGS_STAMP) 2>/dev/null),$(TEST_FLAGS_SIG))
     $(shell printf '%s\n' '$(TEST_FLAGS_SIG)' > $(TEST_FLAGS_STAMP).$$$$ && mv $(TEST_FLAGS_STAMP).$$$$ $(TEST_FLAGS_STAMP))
 endif

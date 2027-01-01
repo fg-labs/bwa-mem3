@@ -1853,9 +1853,15 @@ export OBJS_SIG
 $(OBJS_STAMP): FORCE
 	$(call WRITE_STAMP,OBJS_SIG)
 
+# The flags this archive was built with, for test/Makefile: the arch flags, which it
+# compiles the test objects with, on line 1, then all of them. Not .build-flags,
+# which a make with other flags rewrites even when it does not build the archive.
+BWA_LIB_FLAGS = $(BWA_LIB).flags
+
 $(BWA_LIB):$(OBJS) $(KERNEL_TIER_OBJS) $(OBJS_STAMP)
 	rm -f $(BWA_LIB)
 	$(AR) rcs $(BWA_LIB) $(OBJS) $(KERNEL_TIER_OBJS)
+	@printf '%s\n' '$(ARCH_FLAGS)' "$$FLAGS_SIG" > $(BWA_LIB_FLAGS)
 
 # htslib: minimal configure (no lzma/bz2/curl/S3/GCS/plugins), zlib only.
 # Guard on config.mk (only created by ./configure) rather than Makefile, which
@@ -2047,7 +2053,7 @@ ifeq ($(DRY_RUN),)
 endif
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(LINK_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) $(MIMALLOC_HARNESSES) $(OTHER_TEST_BINS) bwa-mem3.arm64
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(LINK_STAMP) $(BWA_LIB) $(BWA_LIB_FLAGS) $(EXE) $(STANDALONE_TESTS) $(MIMALLOC_HARNESSES) $(OTHER_TEST_BINS) bwa-mem3.arm64
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean

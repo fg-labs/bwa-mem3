@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Every standalone and doctest binary must relink when a linked archive changes, and
-# the test flag stamp must follow the parent's compile flags (its .build-flags).
+# the test objects must follow the flags libbwa.a was built with (libbwa.a.flags).
 # Requires a matching-flags vendored build: make -C test all. MAKE selects make.
 # Dry runs use -W; only the executed link touches timestamps, restored on exit.
 # System mode is dependency-tested without requiring an installed system zlib-ng.
@@ -175,27 +175,61 @@ exit 1
 EOF
 chmod +x "$fixture/link"
 
-# Test objects follow the parent's compile flags (its .build-flags): SIMD_WIDTH8/16
-# size test buffers, so objects kept from another arch overrun them. The stamp keys
-# on the text, so flags switched and restored (only the mtime moves) do not count.
-stamp_after() { # <parent flag text>: the test flag stamp after the parent recorded it
-    printf '%s\n' "$1" > "$fixture/.build-flags"
+# Test objects follow the flags of libbwa.a, which its rule records next to it:
+# SIMD_WIDTH8/16 size test buffers, so objects kept from another arch overrun them.
+# The stamp keys on the text, so flags switched and restored (only the mtime moves)
+# do not count.
+# First the real rule, on a scratch archive of one object that is already built. A
+# make with other flags that does not build the archive must leave the record alone.
+if [[ ! -s libbwa.a.flags ]]; then
+    echo "FAIL: libbwa.a.flags does not exist or is empty - rebuild libbwa.a"
+    exit 1
+fi
+probe=(-s -o src/utils.o "BWA_LIB=$refdir/lib.a" "FLAGS_STAMP=$refdir/flags" "OBJS_STAMP=$refdir/objs"
+    OBJS=src/utils.o KERNEL_TIER_OBJS=)
+"$MAKE" "${probe[@]}" ARCH_FLAGS=-DPROBE_A "$refdir/lib.a" > /dev/null
+"$MAKE" "${probe[@]}" ARCH_FLAGS=-DPROBE_B "$refdir/flags" > /dev/null
+if ! grep -q -- -DPROBE_B "$refdir/flags"; then
+    echo "FAIL: the flag stamp does not record the arch flags of the last make"
+    exit 1
+fi
+if [[ $(sed -n 1p "$refdir/lib.a.flags") != -DPROBE_A || $(sed -n 2p "$refdir/lib.a.flags") != *-DPROBE_A* ]]; then
+    echo "FAIL: the record of an archive built with -DPROBE_A reads:"
+    cat "$refdir/lib.a.flags"
+    exit 1
+fi
+stamp_after() { # <arch flags> <all flags>: the test flag stamp after a library build with them
+    printf '%s\n' "$@" > "$fixture/libbwa.a.flags"
     "$MAKE" -s -C "$fixture/test" print-TEST_FLAGS_STAMP > /dev/null
     cat "$fixture/test/.test-build-flags"
 }
-sig_a=$(stamp_after arch-a)
-sig_b=$(stamp_after arch-b)
-sig_a_again=$(stamp_after arch-a)
-rm "$fixture/.build-flags"
-if [[ $sig_a == "$sig_b" ]]; then
-    echo "FAIL: the test flag stamp ignores a change of the parent's compile flags"
+sig_a=$(stamp_after -DARCH_A all-a)
+sig_b=$(stamp_after -DARCH_B all-a)
+sig_other=$(stamp_after -DARCH_A all-b)
+sig_a_again=$(stamp_after -DARCH_A all-a)
+# A standalone make compiles with the library's arch flags, not its own -march=native
+# -mtune=native. It keeps those of an environment CXXFLAGS, which the library had too.
+x86=(-s -C "$fixture/test" UNAME_M=x86_64 UNAME_S=Linux print-CXXFLAGS)
+standalone=$(env -u CXXFLAGS "$MAKE" "${x86[@]}" | tail -n 1)
+from_env=$(CXXFLAGS=-march=native "$MAKE" "${x86[@]}" | tail -n 1)
+rm "$fixture/libbwa.a.flags"
+if [[ " $standalone " != *" -DARCH_A "* || $standalone == *=native* ]]; then
+    echo "FAIL: a standalone make -C test compiles with '$standalone', not the arch flags of libbwa.a"
+    exit 1
+fi
+if [[ " $from_env " != *" -march=native -DARCH_A "* ]]; then
+    echo "FAIL: with CXXFLAGS=-march=native a standalone make -C test compiles with '$from_env'"
+    exit 1
+fi
+if [[ $sig_a == "$sig_b" || $sig_a == "$sig_other" ]]; then
+    echo "FAIL: the test flag stamp ignores a change of the flags of libbwa.a"
     exit 1
 fi
 if [[ $sig_a != "$sig_a_again" ]]; then
-    echo "FAIL: the test flag stamp changes although the parent's compile flags were restored"
+    echo "FAIL: the test flag stamp changes although the flags of libbwa.a were restored"
     exit 1
 fi
-echo "ok: the test flag stamp follows the text of the parent's compile flags"
+echo "ok: the test objects follow the flags libbwa.a was built with"
 hold_inputs=()
 for object in test/*.o test/framework/*.o test/unit/*.o test/integration/*.o test/framework/*.a; do
     [[ -e $object ]] && hold_inputs+=(-o "${object#test/}")
@@ -276,4 +310,4 @@ if ((rc != 0)); then
     exit "$rc"
 fi
 echo 'ok: standalone make executed archive-only relink; packed_text_test ran successfully'
-echo "PASS: make_test_relink (${#bins[@]} legacy/doctest binaries; external and in-parent archive updates; unchanged/system controls; test flag stamp)"
+echo "PASS: make_test_relink (${#bins[@]} legacy/doctest binaries; external and in-parent archive updates; unchanged/system controls; flags of libbwa.a)"

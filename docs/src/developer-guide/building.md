@@ -255,6 +255,14 @@ The stamps hold flag text, not the contents of files the flags name: after repla
 profile passed as `EXTRA_CXXFLAGS=-fprofile-use=...`, run `rm -f .build-flags` so the next
 `make` rebuilds. `make clean` would also do it, but deletes `pgo_profiles/`.
 
+`libbwa.a.flags` records the flags `libbwa.a` was built with. `make -C test` compiles the test
+objects with the same arch flags, and rebuilds them when the recorded flags change. A library
+built with `EXTRA_CXXFLAGS` or, on ARM, `ARM_CPU`, `ARM_TUNE` or `ARM_CACHE_LINE` needs the same
+settings on the `make -C test` command line. One built with `CXXFLAGS` in the environment needs
+the same `CXXFLAGS` in the environment of `make -C test`: an `-march` there can change the SIMD
+width, and on the command line it would drop the recorded arch flags. Changing only these settings
+does not rebuild existing test objects, so run `make -C test clean` first.
+
 All are build artifacts: `make clean` removes them and `.gitignore` covers them.
 `test/regression/make_header_deps.sh` guards the mechanism — it enumerates the Makefile's
 object lists and checks that every one of them that the tree has actually *built* has a
