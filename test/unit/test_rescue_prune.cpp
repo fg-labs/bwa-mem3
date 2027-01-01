@@ -1240,12 +1240,12 @@ TEST_CASE("rescue_prune_meth_x86_default: 0 only on Zen 5 at the AVX-512BW tier"
 }
 
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
-// same output, so it is pinned here. 1500 on aarch64 and 1000 on x86 only where the pruned pass-0
+// same output, so it is pinned here. 1500 on Apple silicon and 1000 elsewhere, only where the pruned pass-0
 // parents are banded (banding on with a pass-0 cost gate above 0, and not a --meth run that leaves
 // its pruned windows unbanded); 400 everywhere else. The same on every tier.
 TEST_CASE("rescue prune: the default hit gate by pass-0 banding and --meth"
           * doctest::test_suite("unit/pair")) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__APPLE__)
     const int want_banded = 1500;
 #else
     const int want_banded = 1000;
