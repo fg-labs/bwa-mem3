@@ -886,6 +886,30 @@ Precedence, highest first:
 | `--fast` | implies `--chunk-cap 256000000` |
 | *(default)* | no cap — identical batching to `bwa`/`bwa-mem2` |
 
+#### `--cohort-slices INT`, `--cohort-ramp-first INT`, `--cohort-ramp-ratio FLOAT` — slices of the first batch
+
+`mem` reads the first batch as a ramp of up to `--cohort-slices` growing slices
+(default 6, at most 20; `0` reads it in one piece), so alignment starts before
+the whole batch has been read. Later batches are always read whole, because
+their read already overlaps the alignment of the batch before. The slices do not
+move the batch boundary, so the output is unchanged. With `-p`
+the first batch is not sliced.
+
+- `--cohort-ramp-first` is the size of the first slice in bases (default
+  16000000), at most half the batch, so that a small batch still gets two
+  slices. It is an absolute size rather than a fraction of the batch because
+  neither of its costs grows with the batch: the read of this slice overlaps
+  nothing, and each extra slice costs one more pipeline pass. `0` makes the
+  first slice `batch / ratio^slices` instead.
+- `--cohort-ramp-ratio` is the size of each slice relative to the one before
+  (default 1.6; a ratio that is not above 1 is replaced by the default). If the
+  slices grow faster than the reader can deliver the next one while the current
+  one is being aligned, the pipeline stalls. The ratio at which that happens
+  falls as `-t` rises, because only alignment scales with threads.
+
+`BWA_MEM3_COHORT_SLICES`, `BWA_MEM3_COHORT_RAMP_FIRST` and
+`BWA_MEM3_COHORT_RAMP_RATIO` override the options.
+
 #### `-v INT` — verbosity
 
 Controls stderr diagnostic output: `1` = errors only, `2` = warnings,
@@ -1842,6 +1866,18 @@ The resolved state is recorded on the `--fast` audit line — `[M::main_mem] --f
 --no-adaptive-band …` — so the run record shows exact extension was in force (the off
 state would otherwise be invisible).
 
+#### `--no-band-cert` — turn off the certified extension band
+
+By default, extension scores each pair in a narrow band first and keeps that
+result only when a certificate proves it equal to the full-width one; every
+other pair runs the full-width ladder. `--no-band-cert` runs the full-width
+ladder for every pair. By that per-pair certificate, alignment records are
+byte-identical either way, so the option only removes the speedup: it is an
+escape hatch and a handle for A/B checks. It has no effect with `--fast`,
+`--adaptive-band` or `--no-adaptive-band`, which already turn the certified band
+off. See [Certified adaptive extension
+band](../whats-different/features.md#certified-adaptive-extension-band-default-on---no-band-cert-to-disable).
+
 #### `--keep-contained-ext` — opt out of the contained-seed extension skip
 
 By default, `bwa-mem3 mem` skips the banded Smith-Waterman extension of a seed that the
@@ -1854,10 +1890,10 @@ extension driver **stages** the work and lets Pass 3 say which seeds it needs:
 - The first pass **holds back** each seed that lies on the diagonal of an earlier seed of the
   same chain (the pieces of one alignment split by mismatches, and the shorter re-seeded copies
   inside a long seed): the earlier seed's extension nearly always covers it. On a read longer
-  than 151 bp it holds back every seed but its chain's first, whatever the diagonal: a long
-  read's chain also carries seeds on nearby diagonals (pieces split by an indel), which the first
-  seed's extension usually covers too. Every other seed is extended in the main batch, as without
-  staging.
+  than 151 bp (`BWA3_EXT_WIDE_MINLEN`) it holds back every seed but its chain's first, whatever
+  the diagonal: a long read's chain also carries seeds on nearby diagonals (pieces split by an
+  indel), which the first seed's extension usually covers too. Every other seed is extended in
+  the main batch, as without staging.
 - Pass 3 then runs unchanged over every seed. A held-back seed it purges before the read pauses
   (below) is never extended.
   When it is about to **keep** a held-back seed, or to enter its fallback scan (taken once a
@@ -1989,6 +2025,34 @@ extra candidate can move `XS`, secondaries, and `MAPQ` on multi-mapping reads;
 high-confidence placement is unaffected. For the placement/mismap validation, see
 [Settings profiles → `--extend-mate-concordant`](../best-practices/settings-profiles.md#mate-concordant-chain-retention---extend-mate-concordant).
 
+#### `--extend-tie-frac FLOAT` / `--extend-tie-floor INT` — extend only competitive chains
+
+Off by default (`0`). With `FLOAT` above 0 (at most 1), a chain is extended only
+if its weight is at least `FLOAT` times the weight of the read's best chain. This
+trims chains that cannot compete and still extends genuine near-ties. The
+threshold is truncated to an integer: with a best weight of 19 and `FLOAT` 0.95
+it is 18, not 18.05. The gate adds to `--max-extend-chains`, which limits the
+number of chains, and also works when that cap is off.
+
+`--extend-tie-floor INT` exempts the `INT` highest-weight chains from the gate. It
+does not exempt them from `--max-extend-chains`, so a floor above that cap has no
+further effect. At `0` (the default) there is no floor and the gate applies to
+every chain; the best chain always passes it. The floor does nothing unless
+`--extend-tie-frac` is above 0.
+
+**Not byte-identical when it drops a chain**: `XS`, secondary alignments and
+MAPQ can change. `--fast` sets `0.95` and `1`. See
+[Equivalence](../whats-different/equivalence.md)
+([#269](https://github.com/fg-labs/bwa-mem3/pull/269)).
+
+#### `--extend-csub` — account for dropped chains in MAPQ
+
+Off by default. When `--max-extend-chains` or `--extend-tie-frac` drops chains,
+uses a calibrated estimate of the best dropped chain's score as a competitor of
+the primary alignment, so that dropping chains does not inflate MAPQ. **Not
+byte-identical**: it changes MAPQ. `--fast` turns it on
+([#269](https://github.com/fg-labs/bwa-mem3/pull/269)).
+
 #### `-h INT[,INT]` — secondary alignment reporting
 
 If there are fewer than `INT` hits with score exceeding `FLOAT` (see `-z`)
@@ -2045,6 +2109,8 @@ run without `--adaptive-band`, the adaptive banding introduced in
 mate-concordant chain the cap would otherwise drop — and is included for both non-meth and `--meth`
 `--fast` (see
 [Settings profiles → `--extend-mate-concordant`](../best-practices/settings-profiles.md#mate-concordant-chain-retention---extend-mate-concordant)).
+
+`--fast` also implies [`--chunk-cap 256000000`](#--chunk-cap-int--upper-bound-on-the-auto-scaled-batch-size).
 
 `--fast` keeps the default's mate-rescue method, exact rescue pruning, which gives the same rescue
 results as the full-window SW (it still caps the rescue rounds with `-m 10`). Earlier releases also set `--rescue-kmer=6` here. That was a
@@ -2111,6 +2177,35 @@ stderr (`[M::main_mem] --fast: ...`) so runs are self-documenting. The line also
 records the resolved rescue state: `--rescue-kmer=0` (`=6` under `--meth-context cpg`) unless
 you set an explicit K, and `--rescue-skip` when given.
 
+### Deduplication of repeated work
+
+Each of these three options takes `off`, `on` or `auto` (the default). `auto`
+measures at run time whether the deduplication saves more time than it costs,
+latches on or off, and measures again periodically (under `--meth`, `--dedup-reads`
+goes by the share of duplicate pairs instead). Alignment records are byte-identical in
+every mode, by construction; only the `@PG` `CL:` field, which records the command line,
+can differ.
+
+#### `--dedup STR` — identical extension jobs
+
+Scores identical extension Smith-Waterman jobs within a batch once and copies the
+result. See
+[`--dedup`](../whats-different/features.md#--dedup-extension-dp-job-deduplication).
+
+#### `--dedup-reads STR` — identical read pairs
+
+Aligns each distinct read pair once within a chunk. A duplicate pair reuses that
+alignment but runs the per-read SAM stage (pairing, MAPQ, tie-breaks) itself. It
+helps amplicon and UMI panels with PCR duplicates and has next to no effect on
+WGS or exome data, where exact duplicate pairs are rare. See
+[`--dedup-reads`](../whats-different/features.md#--dedup-reads-whole-read-pair-memoization).
+
+#### `--ks-dedup STR` — suffix-array intervals shared by reads
+
+Resolves each distinct suffix-array interval once per chunk of seed lookups and
+copies the coordinates to the other reads that have it. See
+[`--ks-dedup`](../whats-different/features.md#--ks-dedup-cross-read-sa-interval-deduplication).
+
 ### Methylation (`--meth`)
 
 #### `--meth` — enable bisulfite alignment mode
@@ -2121,12 +2216,18 @@ seeds in the converted `.meth` seed index, then extended and scored against the
 `XR:Z`/`XG:Z`/`XM:Z`, opt-in chimera QC). The reference must have been indexed with
 `bwa-mem3 index --meth`.
 
-Requires a [directional library](../methylation/overview.md#library-orientation).
+Requires a [directional library](../methylation/overview.md#library-orientation); check
+the library protocol before aligning.
 
 An optional chemistry selects the `XM:Z` call polarity and the scoring default:
-`--meth` / `--meth=emseq` for bisulfite and EM-seq, `--meth=taps` for TAPS, and
+`--meth` / `--meth=emseq` for bisulfite and EM-seq, `--meth=taps` for TAPS
+(TET-assisted pyridine borane), and
 `--meth=5base` for Illumina 5-base (the TAPS chemistry; see
-[Illumina 5-base libraries](../methylation/5base.md)). Write it with `=`.
+[Illumina 5-base libraries](../methylation/5base.md)). `em-seq` and `bisulfite` are
+aliases of `emseq`, and `5-base` of `5base`. Write it with `=`: `--meth=taps`, not
+`--meth taps`. Under `emseq` the unmethylated `C` converts, under `taps` and `5base`
+the methylated one, so TAPS or 5-base data aligned without `=taps` or `=5base` gets
+every methylation call inverted.
 
 `--meth` does not choose an output format: records are SAM text by default and BAM
 under `--bam`, the same rule as without `--meth`. Both containers serialize the same
@@ -2205,11 +2306,35 @@ for the accuracy trade-off and
 
 `all` (default), `none`, a comma-separated inclusion list (`XR,XG`), or
 `^`-prefixed exclusions (`^XM`). Inclusion and exclusion forms cannot be mixed.
+The list is separated by commas, not spaces: in `--meth-tags XR XG`, `XG` is taken as
+the reference. An exclusion can also be written `-XM`; prefer that in scripts, since
+zsh with `EXTENDED_GLOB` reads a bare `^XM` as a negated glob.
 A deselected tag is not computed, so `^XM` skips the per-read methylation-call
 pass as well as its bytes — `XM:Z` is a read-length string and is ~33% of the
 BAM. Keep it for Bismark-family tools; drop it for MethylDackel/biscuit, which
 recompute from the reference. Only meaningful with `--meth`.
 See [Flags → --meth-tags](../methylation/flags.md#--meth-tags-spec).
+
+#### `--meth-seed-prune[={spec30|baseline|off}]` — drop spurious seeds
+
+Drops the short, repetitive seeds that the converted 3-letter alphabet produces,
+before their positions are looked up. On by default under `--meth`; write the value
+with `=`.
+
+- `spec30` (default) applies a per-read rule that depends on the read's longest seed.
+- `baseline` drops seeds shorter than 25 bp that occur more than once.
+- `off` keeps every seed.
+
+**Not byte-identical to `off`**
+([#441](https://github.com/fg-labs/bwa-mem3/pull/441)). It is the default
+because bwa and bwa-mem2 have no bisulfite mode whose output it would have to
+match. On an index with a `.alt`, a read that the prune leaves with an ALT hit
+and no equal or better primary-assembly hit overlapping it (by at least half of
+the shorter hit on the read by default; `-X` sets the fraction) is aligned again without the prune, together with
+its mate, also under `-j`; `BWAMEM3_METH_PRUNE_ALT_REALIGN=off` (or `0`) turns
+that off. `BWAMEM3_METH_SEED_PRUNE` (`spec30`, `baseline` or `off`) overrides
+the option. The rules, the measured speedup and accuracy are in
+[`--meth-seed-prune`](../whats-different/features.md#--meth-seed-prune-bisulfite-seed-prune).
 
 #### `--set-as-failed {f|r}` — strand QC-fail flag
 
@@ -2343,7 +2468,8 @@ where it keeps htslib's own buffer, which is not flushed at each newline;
 
 Map the FM-index occurrence table on explicit
 **1 GB huge pages** from the host's hugetlb pool, to cut data-TLB page walks in
-seeding. The suffix-array samples stay on the default pages. hg38 needs 6 free
+seeding on hosts where 1 GB pages reach the TLB. The suffix-array samples stay on
+the default pages. hg38 needs 6 free
 1 GB pages, and a `--meth` index about twice that. A table of 512 MiB or less (a
 small genome) stays on the default pages, since rounding it up to a whole 1 GB
 page would more than double it. **Safe by default:** when the pool is missing or

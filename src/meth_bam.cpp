@@ -728,8 +728,8 @@ int meth_mem_aln_to_bam(bam1_t *b,
      * XG:Z (genome strand) and XM:Z (methylation call string) only on
      * mapped records. Each is additionally gated on its --meth-tags bit, and
      * the gate wraps the value's derivation rather than just the append, so a
-     * deselected tag costs nothing to compute -- the contract --help and the
-     * methylation docs state. */
+     * deselected tag costs nothing to compute -- the contract the methylation
+     * docs state. */
     if (opt->meth_tags & MEM_METH_TAG_XR) {
         /* XR:Z is the read's conversion: R1 (meth_base_ot 1, OT) is C->T, R2
          * (0, OB) is G->A. -1 marks a non---meth read, which gets no XR. */

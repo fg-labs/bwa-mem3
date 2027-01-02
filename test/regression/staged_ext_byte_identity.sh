@@ -26,7 +26,7 @@
 # at the default length (they finish in one wave) and fewer at length 0. Under
 # --meth, the same layout with 100 bp blocks (converted) must match the reference
 # in 1 and 3 waves, with 3 running more second batches and extending fewer seeds
-# late. The help text and performance.md must quote the defaults the runs pin.
+# late. mem.md and performance.md must quote the defaults the runs pin.
 #
 # The staged extension's fallback pause -- a read whose Pass 3 keeps an alnreg
 # with no bounds drops to the original scan, which can read later slots, so the
@@ -161,14 +161,16 @@ case $(uname -m) in
     aarch64 | arm64) wdefault=3 ;;
     *) wdefault=1 ;;
 esac
-# The help text and performance.md quote the defaults that the runs below pin (151 for
-# BWA3_EXT_WIDE_MINLEN, the wave count above), so a changed default fails here until
-# they are updated too.
-usage=$("$BWA_MEM3" mem 2>&1 || true)
-grep -qF "longer than 151 bp (BWA3_EXT_WIDE_MINLEN)" <<< "$usage" \
-    || fail "mem's help text does not quote the BWA3_EXT_WIDE_MINLEN default (151 bp)"
-grep -qF "on aarch64, a read longer than 151 bp in up to three batches, BWA3_EXT_WAVES" <<< "$usage" \
-    || fail "mem's help text does not quote the aarch64 BWA3_EXT_WAVES default (three batches)"
+# mem.md (the --keep-contained-ext section) and performance.md quote the defaults that the
+# runs below pin (151 for BWA3_EXT_WIDE_MINLEN, the wave count above), so a changed default
+# fails here until they are updated too.
+memdoc=$(tr -s '[:space:]' ' ' < "$HERE/../../docs/src/cli/mem.md") # ignore line wrapping
+# shellcheck disable=SC2016 # the backquotes are Markdown code spans in the text searched for
+grep -qF 'On a read longer than 151 bp (`BWA3_EXT_WIDE_MINLEN`) it holds back every seed' <<< "$memdoc" \
+    || fail "mem.md does not quote the BWA3_EXT_WIDE_MINLEN default (151 bp)"
+# shellcheck disable=SC2016 # as above
+grep -qF 'On aarch64 a read longer than 151 bp takes up to three second batches (`BWA3_EXT_WAVES`)' <<< "$memdoc" \
+    || fail "mem.md does not quote the aarch64 BWA3_EXT_WAVES default (three batches)"
 perfdoc="$HERE/../../docs/src/whats-different/performance.md"
 grep -qF 'BWA3_EXT_WIDE_MINLEN="…" is not a non-negative integer; using 151.`' "$perfdoc" \
     || fail "performance.md does not quote the BWA3_EXT_WIDE_MINLEN default (151)"
