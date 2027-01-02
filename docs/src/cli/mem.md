@@ -46,6 +46,163 @@ bwa-mem3 mem --bam -t 16 -o out.bam --fastq-list fastq_list.csv ref.fa
 
 ## Flag reference
 
+### Flags at a glance
+
+Defaults are for a run without presets.
+[`--fast`](#--fast--speed-preset-opt-in-not-byte-identical) and [`--meth`](#scoring)
+change several of them, and `-A` scales the scoring ones. Each flag links to its
+description, on this page or another. `--help` groups some flags differently.
+"Same alignment records" means identical in the tests behind the linked
+description, not proven for every input and CPU.
+
+**Input / output**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`-o STR`](#-o-str--output-file) | output file | stdout |
+| [`--bam[=N]`](#--bamn--emit-bam) | emit BAM; `N` is the compression level, 0 to 9 (bare `--bam` is 0) | off (SAM text) |
+| [`--bam-threads INT`](../whats-different/features.md#--bam-threads-int--parallel-bgzf-compression) | BGZF compression threads for `--bam` | auto (from `-t` and the level) |
+| [`--compat=TARGET`](#--compattarget--byte-identical-output-for-another-aligner) | match the output of `bwa-mem2` v2.2.1 or `bwa-mem` 0.7.19 | `off` |
+| [`--compat-allow-divergent`](../whats-different/features.md#--compat-allow-divergent-force-a-bwa-mem3-lever-under---compat) | with `--compat`, warn about an incompatible option instead of stopping | off |
+| [`-R STR`](#-r-str--read-group-header) | read group header line | none |
+| [`--fastq-list FILE`](#--fastq-list-file--many-fastqs-each-with-its-own-read-group) | align the FASTQs a CSV lists, each row with its own read group | none |
+| [`-H STR/FILE`](#-h-strfile--extra-header-lines) | extra header lines | none |
+| [`-p`](#-p--smart-pairing) | interleaved paired-end input in one file | off |
+| [`-5`](#-5--leftmost-coordinate-primary) | for a split alignment, make the leftmost segment primary | off |
+| [`-q`](#-q--preserve-supplementary-mapq) | keep the MAPQ of supplementary alignments unmodified | off |
+| [`-K INT`](#-k-int--fixed-batch-size) | input bases per batch, whatever `-t` is | 10,000,000 × `-t` |
+| [`--chunk-cap INT`](#--chunk-cap-int--upper-bound-on-the-auto-scaled-batch-size) | upper bound on the automatic batch size | 0 (off) |
+| [`--cohort-slices INT`](#read-inputs) | read the first batch in up to `INT` growing slices; same alignment records | 6 |
+| [`--cohort-ramp-first INT`](#read-inputs) | bases in the first of those slices | 16000000 |
+| [`--cohort-ramp-ratio FLOAT`](#how-values-are-parsed) | growth factor from one slice to the next | 1.6 |
+| [`-v INT`](#-v-int--verbosity) | stderr verbosity | 3 |
+| [`-a`](#-a--all-alignments) | output all alignments of single-end or unpaired reads | off |
+| [`-C`](#-c--append-fastafastq-comment) | append the FASTA/FASTQ comment to each record | off |
+| [`-V`](#-v--reference-header-in-xr-tag) | write the reference header in the `XR` tag | off |
+| [`--md STR`](#--md-str--which-md-tag-to-write) | `MD` tag form: `full`, `short` or `none` | `full` |
+| [`-Y`](#-y--soft-clip-supplementary-alignments) | soft-clip supplementary alignments | off |
+| [`-M`](#-m--mark-shorter-split-hits-as-secondary) | mark shorter split hits as secondary | off |
+| [`-j`](#-j--treat-alt-contigs-as-primary) | treat ALT contigs as primary (ignore the `.alt` file) | off |
+| [`--alt-project MODE`](#--alt-project-mode--let-alt-haplotypes-decide-placement) | let ALT haplotypes decide placement: `primary` or `keep-alt` | off |
+| [`--alt-project-exclude-bed FILE`](#--alt-project-exclude-bed-file--restrict-which-alt-alignments-lift) | `.alt` alignments that overlap this BED do not lift | none |
+| [`--alt-project-min-gap INT`](#--alt-project-min-gap-int--experimental-cross-locus-ambiguity-guard) | score lead a lift needs over hits at other loci (experimental) | 0 (off) |
+
+**Scoring**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`-A INT`](#scoring) | match score | 1 |
+| [`-B INT`](#scoring) | mismatch penalty | 4 |
+| [`-O INT[,INT]`](#scoring) | gap open penalties: deletion, insertion | 6,6 |
+| [`-E INT[,INT]`](#scoring) | gap extension penalties: deletion, insertion | 1,1 |
+| [`-L INT[,INT]`](#scoring) | clipping penalties: 5' end, 3' end | 5,5 |
+| [`-U INT`](#scoring) | penalty for an unpaired read pair | 17 |
+| [`-T INT`](#scoring) | minimum score to output | 30 |
+
+**Paired-end**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`-I FLOAT[,FLOAT[,INT[,INT]]]`](#-i-floatfloatintint--insert-size-distribution) | insert size mean, standard deviation, maximum and minimum | inferred per batch |
+| [`--insert-size-file FILE`](#--insert-size-file-file--insert-size-distribution-from-pestat) | insert-size distribution written by `pestat` | none |
+| [`-m INT`](#-m-int--mate-rescue-rounds) | rounds of mate rescue per read | 50 |
+| [`--rescue-kmer[=K]`](#--rescue-kmerk----rescue-band-int--banded-mate-rescue-opt-in-not-byte-identical) | band mate rescue around a K-mer match (bare: K = 6) | off |
+| [`--rescue-band INT`](#--rescue-kmerk----rescue-band-int--banded-mate-rescue-opt-in-not-byte-identical) | half-width of that band, in bp | 50 |
+| [`--rescue-skip[=true\|false]`](#--rescue-skip--drop-hopeless-mate-rescues-opt-in-not-byte-identical) | with `--rescue-kmer`, skip a rescue whose K-mer anchor is missing or too weak | off |
+| [`--max-rescue-window INT`](#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical) | skip a mate rescue whose window is longer than `INT` bp | 0 (no cap) |
+| [`-S`](#-s--skip-mate-rescue) | skip mate rescue | off |
+| [`-P`](#-p--skip-pairing) | skip pairing | off |
+| [`--hic`](#--hic--hi-c-preset) | Hi-C preset, the same as `-5SP` | off |
+
+**Filtering and extension**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`-c INT`](#-c-int--skip-repetitive-seeds) | skip seeds with more than `INT` occurrences | 500 |
+| [`-D FLOAT`](#-d-float--chain-length-fraction) | drop chains shorter than this fraction of the longest overlapping chain | 0.50 |
+| [`-W INT`](#-w-int--minimum-seeded-bases) | drop chains with fewer seeded bases | 0 |
+| [`--min-ext-len INT`](#--min-ext-len-int--skip-smith-waterman-extension-of-short-seeds) | do not extend seeds shorter than `INT` when the chain has a longer one | 0 (off) |
+| [`--max-extend-chains INT`](#--max-extend-chains-int--cap-chains-extended-per-read) | extend only the top `INT` chains of a read | 0 (off) |
+| [`--extend-tie-frac FLOAT`](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture) | extend only chains with at least this fraction of the best chain's weight | 0 (off) |
+| [`--extend-tie-floor INT`](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture) | number of top chains exempt from `--extend-tie-frac` | 0 |
+| [`--extend-csub`](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture) | count chains dropped before extension as competitors in MAPQ | off |
+| [`--extend-mate-concordant[=INT]`](#--extend-mate-concordant--retain-mate-concordant-chains-under-a-chain-cap) | keep chains that fit a mate chain when `--max-extend-chains` would drop them | off |
+| [`--adaptive-band`](#--adaptive-band--adaptive-banded-smith-waterman-for-medium-length-reads) | start extension in a narrow band and widen it as needed | off |
+| [`--no-adaptive-band`](#--no-adaptive-band--force-exact-extension-opt-out-of---adaptive-band) | extend at full width, also under `--fast` | off |
+| [`--no-band-cert`](../whats-different/features.md#certified-adaptive-extension-band-default-on---no-band-cert-to-disable) | turn off the certified extension band; same alignment records | off (band on) |
+| [`--keep-contained-ext`](#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip) | turn off the contained-seed extension skip; same alignment records | off (skip on) |
+| [`--skip-contained-ext`](#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip) | deprecated; does nothing | off |
+| [`--smem-dedup`](../whats-different/features.md#--smem-dedup-smem-deduplication) | drop identical exact-match seeds before chaining | off |
+| [`--seed-order STR`](../whats-different/features.md#--seed-order-seed-reordering-before-chaining) | order of seeds before chaining | `off` |
+| [`--dedup STR`](../whats-different/features.md#--dedup-extension-dp-job-deduplication) | reuse identical extension jobs: `off`, `on` or `auto`; same alignment records | `auto` |
+| [`--dedup-reads STR`](../whats-different/features.md#--dedup-reads-whole-read-pair-memoization) | align identical read pairs once: `off`, `on` or `auto`; same alignment records | `auto` |
+| [`--ks-dedup STR`](../whats-different/features.md#--ks-dedup-cross-read-sa-interval-deduplication) | look up repeated suffix-array intervals once: `off`, `on` or `auto`; same alignment records | `auto` |
+| [`-h INT[,INT]`](#-h-intint--secondary-alignment-reporting) | most hits for which `XA` is written; the second value applies when any is on an ALT contig | 5,200 |
+| [`-z FLOAT`](#-z-float--secondary-score-fraction) | score fraction of the best hit that `-h` counts from | 0.80 |
+| [`-u`](#-u--emit-xb-instead-of-xa) | write `XB` instead of `XA` | off |
+
+**Speed preset**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`--fast`](#--fast--speed-preset-opt-in-not-byte-identical) | preset of speed options; changes alignments | off |
+
+**Methylation**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`--meth[=CHEM]`](#--meth--enable-bisulfite-alignment-mode) | bisulfite, EM-seq (`emseq`), TAPS (`taps`) or 5-base (`5base`) reads | off (bare: `emseq`) |
+| [`--meth-scoring STR`](#--meth-scoring-collapsedgenomicneutral--bisulfitetaps-scoring-model) | scoring of converted bases: `collapsed`, `genomic` or `neutral` | `genomic`; `neutral` for `taps` and `5base` |
+| [`--meth-mapq STR`](#--meth-mapq-conversion-blindscoring--methylation-independent-mapq) | `conversion-blind` or `scoring` | `conversion-blind` for `emseq` with `genomic`, else `scoring` |
+| [`--meth-mapq-max-len INT`](#--meth-mapq-max-len-int--read-length-the-conversion-blind-mapq-applies-to) | longest read that `conversion-blind` applies to | 0 (every length) |
+| [`--meth-context STR`](#--meth-context-allcpg--where-a-conversion-is-free) | where a conversion is free: `all` or `cpg` | `all` |
+| [`--meth-tags SPEC`](#--meth-tags-spec--select-which-bismark-tags-are-emitted) | Bismark tags to write | `all` |
+| [`--meth-seed-prune[=STR]`](../whats-different/features.md#--meth-seed-prune-bisulfite-seed-prune) | drop short repetitive seeds: `spec30`, `baseline` or `off` | `spec30` under `--meth` |
+| [`--set-as-failed f\|r`](#--set-as-failed-fr--strand-qc-fail-flag) | mark one strand as QC-fail | none |
+| [`--chimera-qc`](#--chimera-qc--opt-in-to-bwamethpy-style-chimera-heuristic) | chimera check in the style of bwameth.py | off |
+
+**Threads and memory**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`-t INT`](#-t-int--number-of-threads) | number of threads, at most 256 | 1 |
+| [`--huge-pages`](#--huge-pages--put-the-index-on-1-gb-huge-pages-linux-opt-in) | put the occurrence table on 1 GB pages (Linux) | off |
+| [`--low-memory`](#--low-memory--the-smallest-memory-index-opt-in) | the smallest-memory index; needs a `.tsa16` file | off |
+| [`--compact-occ`](#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in) | occurrence checkpoints in half the memory | off |
+
+**Supplementary MAPQ and tie-breaking**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`--supp-rep-hard-cap INT`](#--supp-rep-hard-cap-int--cap-mapq-for-repetitive-supplementary-alignments) | MAPQ 0 for supplementary alignments with a seed this repetitive | 0 (off) |
+| [`--proper-pair-from-emitted`](#--proper-pair-from-emitted--derive-flag-0x2-from-the-emitted-alignment) | set FLAG `0x2` from the alignment that is written | off |
+| [`--tie-break STR`](#--tie-break-str--what-seeds-equal-score-tie-breaks) | what breaks ties between equal scores: `index` or `name` | `index` |
+
+**Seeding and debug**
+
+| Flag | Description | Default |
+|---|---|---|
+| [`-k INT`](#-k-int--minimum-seed-length) | minimum seed length | 19 |
+| [`-w INT`](#-w-int--band-width) | band width | 100 |
+| [`-d INT`](#-d-int--x-dropoff) | X-dropoff | 100 |
+| [`-r FLOAT`](#-r-float--re-seeding-factor) | re-seed inside seeds longer than `-k` times this | 1.5 |
+| [`-y INT`](#-y-int--third-round-seed-occurrence-threshold) | occurrence threshold of the third seeding round | 20 |
+| [`--legacy-reader`](#--legacy-reader--use-the-legacy-input-reader) | use the older input reader | off |
+| `--help` | print the option list and exit | — |
+
+**Accepted, but not listed by `--help`**
+
+| Flag | Description | Default |
+|---|---|---|
+| `-1` | single-threaded input and output | off |
+| [`-f STR`](#-o-str--output-file) | the same as `-o` | stdout |
+| `-x STR` | preset: `pacbio`, `pbref`, `ont2d` or `intractg` (prints a warning to use minimap2) | none |
+| `-s INT` | re-seed inside a long seed only if it occurs at most `INT` times | 10 |
+| `-G INT` | seeds this many bp apart or more are not chained | 10000 |
+| `-N INT` | most chains to extend per read among those that overlap another chain | 1073741824 |
+| `-X FLOAT` | overlap, as a fraction of the shorter, at which two hits or chains compete | 0.50 |
+| `-Q INT` | alignment length above which MAPQ is scaled down | 50 |
+
 ### Input / output
 
 #### Read inputs
@@ -2034,7 +2191,7 @@ the integer ones. `-O`, `-E`, `-L` and `-h` take `INT[,INT]`; like bwa, they
 accept any punctuation character as the separator (`5;10` is `5,10`) except
 `.`, so `2.5` is refused as a fraction rather than run as `2,5`. The ranges
 are given with the options above; `-s`, `-G`, `-N` and `-Q`, which have no
-entry of their own, take an integer in `0..2147483647`, and `-X` a number in
+section of their own, take an integer in `0..2147483647`, and `-X` a number in
 `0..FLT_MAX` (about `3.4e38`). `--cohort-ramp-ratio` (and
 `BWA_MEM3_COHORT_RAMP_RATIO`) only has to parse: a ratio that is not above 1,
 `nan` included, is reported with an `[M::]` line and replaced by the default
