@@ -1744,6 +1744,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_io_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_seed_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_extend_cli.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/dropped_chain_mapq.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_pair_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/pestat_insert_size_file.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/verbose_debug_whole_lines.sh

@@ -1398,7 +1398,8 @@ selected ends and either selected end is lifted, both MAPQs are capped at
 `min(60, round(6.02 * max(0, pair_score - competitor_score - INT * -A) / -A))`.
 The competitor score is the greatest of the best alternative pair, the unpaired
 score and, with `--extend-csub`, the estimated pair score of a competitor whose
-chains were pruned before extension, so that estimate can set the competitor score
+chains were pruned before extension (leaving out chains shown to align to another
+part of the read than the selected end), so that estimate can set the competitor score
 and lower the cap. This cap only lowers MAPQ; it does not change placement or
 alignment scores. Ordinary selected pairs, single-end reads, and unpaired
 fallbacks receive no extra cap. It is a development experiment, not a calibrated

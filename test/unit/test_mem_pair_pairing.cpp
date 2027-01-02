@@ -39,6 +39,7 @@
 // contig offsets.
 
 #include "doctest/doctest.h"
+#include "capped_list.h"
 #include "bwamem.h"
 #include "bntseq.h"
 #include "wang_hash64.h"
@@ -213,7 +214,7 @@ PairResult run_pair(const mem_opt_t *opt, const Bns &B, const mem_pestat_t pes[4
     for (int r = 0; r < 2; ++r) {
         a[r].n = a[r].m = regs[r].size();
         a[r].a = regs[r].empty() ? NULL : regs[r].data();
-        a[r].capped_w = 0;
+        a[r].capped = NULL;
     }
     bseq1_t s[2];
     memset(s, 0, sizeof(s));
@@ -242,14 +243,16 @@ struct Resolved {
 
 // Runs mem_pair_resolve_batch_post with mate rescue off. `regs` is resolved in
 // place (mem_mark_primary_se reorders it), so z indexes the reordered vectors.
+// capped0, capped1: the chains --extend-csub dropped on each end.
 Resolved resolve(mem_opt_t *opt, const Bns &B, const mem_pestat_t pes[4],
-                 std::vector<mem_alnreg_t> regs[2], uint64_t id) {
+                 std::vector<mem_alnreg_t> regs[2], uint64_t id, mem_capped_t *capped0 = NULL,
+                 mem_capped_t *capped1 = NULL) {
     opt->flag |= MEM_F_NO_RESCUE;
     mem_alnreg_v a[2];
     for (int r = 0; r < 2; ++r) {
         a[r].n = a[r].m = regs[r].size();
         a[r].a = regs[r].data();
-        a[r].capped_w = 0;
+        a[r].capped = r == 0 ? capped0 : capped1;
     }
     bseq1_t s[2];
     memset(s, 0, sizeof(s));
@@ -640,6 +643,60 @@ TEST_CASE("mem_pair_resolve_batch_post: near runners-up lower q_pe"
     CHECK(regs[0][0].score == 100);
     CHECK(r.q_se[0] == 21);
     CHECK(r.q_se[1] == 60);
+}
+
+TEST_CASE("mem_pair_resolve_batch_post: --extend-csub charges a dropped chain only on its part of the read"
+          * doctest::test_suite("unit/pair")) {
+    // End 0 is [1000, 1100), read bases [0, 100) of a 200 base read; the mate at
+    // [1200, 1300) reverse pairs with it at 299: o = 200, no runner-up, and the
+    // ends apart score 183, so q_pe = (int)(6.02 * 17 + .499) -> 60 and both ends
+    // get 60. Chains of weight 99 were dropped.
+    OptGuard g;
+    g.o->extend_csub = 1;
+    Bns B(1, 100000);
+    mem_pestat_t pes[4];
+    pes_i300(pes);
+    std::vector<mem_alnreg_t> regs[2];
+    regs[0].push_back(B.fwd(0, 1000, 100));
+    regs[1].push_back(B.rev(0, 1200, 100));
+    SUBCASE("end 0, on the other half of the read: no charge") {
+        bwa_tests::CappedList dropped({{99, 100, 200}});
+        const Resolved r = resolve(g.o, B, pes, regs, 7, dropped.get());
+        REQUIRE(r.paired == 1);
+        CHECK(regs[0][0].sub == 0);
+        CHECK(r.q_se[0] == 60);
+        CHECK(r.q_se[1] == 60);
+    }
+    SUBCASE("end 0, on the same bases: its sub") {
+        // sub = min(99, 100 - 1) = 99; end 0 alone: (int)(6.02 * .424376 + .499) = 3.
+        // The estimated pair score is 99 * 100 / 100 = 99, below 183: q_pe stays 60,
+        // and end 0 is raised to min(60, 3 + 40) = 43.
+        bwa_tests::CappedList dropped({{99, 0, 100}});
+        const Resolved r = resolve(g.o, B, pes, regs, 7, dropped.get());
+        REQUIRE(r.paired == 1);
+        CHECK(regs[0][0].sub == 99);
+        CHECK(r.q_se[0] == 43);
+        CHECK(r.q_se[1] == 60);
+    }
+    SUBCASE("both ends, on the same bases: the pair's runner-up too") {
+        // The estimated pair score is 99 + 99 = 198, above 183: q_pe = (int)(6.02 * 2 + .499)
+        // = 12. Each end alone is 3, so both become min(12, 3 + 40) = 12.
+        bwa_tests::CappedList dropped({{99, 0, 100}});
+        const Resolved r = resolve(g.o, B, pes, regs, 7, dropped.get(), dropped.get());
+        REQUIRE(r.paired == 1);
+        CHECK(regs[0][0].sub == 99);
+        CHECK(regs[1][0].sub == 99);
+        CHECK(r.q_se[0] == 12);
+        CHECK(r.q_se[1] == 12);
+    }
+    SUBCASE("both ends, on the other half of the read: no charge") {
+        bwa_tests::CappedList dropped({{99, 100, 200}});
+        const Resolved r = resolve(g.o, B, pes, regs, 7, dropped.get(), dropped.get());
+        REQUIRE(r.paired == 1);
+        CHECK(regs[1][0].sub == 0);
+        CHECK(r.q_se[0] == 60);
+        CHECK(r.q_se[1] == 60);
+    }
 }
 
 TEST_CASE("mem_pair_resolve_batch_post: repetitive seeds and a tandem hit scale MAPQ"

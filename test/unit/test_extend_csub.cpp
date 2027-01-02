@@ -3,7 +3,8 @@
 // When --max-extend-chains / --extend-tie-frac prunes chains before banded-SW, the
 // pruned competitor is never scored, so it never reaches `sub` in
 // mem_approx_mapq_se and MAPQ comes out overstated. mem_seed_capped_sub seeds it
-// back in from the max WEIGHT among the dropped chains (mem_alnreg_v::capped_w).
+// back in from the WEIGHTS of the dropped chains (mem_alnreg_v::capped), charging
+// each primary the heaviest one not shown to align to another part of the read.
 //
 // It seeds the `sub` (2nd-best score) slot, NOT `csub`. `csub` is the tandem-hit
 // slot, and the PE MAPQ recombination caps on it mate-BLIND *after* the +40 pair
@@ -13,7 +14,7 @@
 // promotable q_se, so pairing rescues reads the mate resolves. SE MAPQ and XS both
 // read max(sub,csub), so single-end output is byte-identical to seeding csub.
 //
-// The estimate is the all-match upper bound `capped_w * match_a` -- a dropped chain
+// The estimate is the all-match upper bound `weight * match_a` -- a dropped chain
 // of weight w could not have scored more than w*a. That bound is deliberately
 // generous, which is why the CLAMP is the load-bearing part of this function:
 //
@@ -35,6 +36,7 @@
 #include <vector>
 
 #include "doctest/doctest.h"
+#include "capped_list.h"
 #include "bwamem.h"
 
 namespace {
@@ -53,46 +55,48 @@ mem_alnreg_t reg(int qb, int qe, int score, int sub = 0, int csub = 0, int secon
     return a;
 }
 
-// Wrap regions in the mem_alnreg_v the function takes, with capped_w set.
+const int MATCH_A = 1;            // opt->a default
+const float MASK_LEVEL = 0.50f;   // opt->mask_level default
+
+// Wrap regions in the mem_alnreg_v the function takes, with the dropped chains. An
+// int is one dropped chain of that weight on a 100 base read, the length most tests use.
 struct RegV {
     std::vector<mem_alnreg_t> storage;
+    bwa_tests::CappedList capped;
     mem_alnreg_v v;
-    RegV(std::vector<mem_alnreg_t> regs, int capped_w) : storage(std::move(regs)) {
+    RegV(std::vector<mem_alnreg_t> regs, int w)
+        : RegV(std::move(regs), bwa_tests::capped_whole(w, 100)) {}
+    RegV(std::vector<mem_alnreg_t> regs, bwa_tests::CappedList dropped)
+        : storage(std::move(regs)), capped(std::move(dropped)) {
         memset(&v, 0, sizeof(v));
         v.a = storage.data();
         v.n = storage.size();
         v.m = storage.size();
-        v.capped_w = capped_w;
+        v.capped = capped.get();
     }
+    RegV(const RegV &) = delete;
+    RegV &operator=(const RegV &) = delete;
 };
-
-const int MATCH_A = 1;  // opt->a default
 
 }  // namespace
 
 TEST_CASE("mem_seed_capped_sub: no-op when nothing was dropped"
           * doctest::test_suite("unit/extend_csub")) {
-    // capped_w <= 0 is the state whenever the cap/gate is off, or is on but
+    // An empty (NULL) list is the state whenever the cap/gate is off, or is on but
     // dropped nothing. This is what keeps --extend-csub byte-identical on the
     // default path and on --fast with the gate off.
-    SUBCASE("capped_w == 0 (cap/gate off, or dropped nothing)") {
-        RegV r({reg(0, 100, 80, /*sub=*/7)}, /*capped_w=*/0);
-        mem_seed_capped_sub(&r.v, MATCH_A);
-        CHECK(r.v.a[0].sub == 7);
-    }
-    SUBCASE("capped_w < 0 (never-set sentinel)") {
-        RegV r({reg(0, 100, 80, /*sub=*/7)}, /*capped_w=*/-1);
-        mem_seed_capped_sub(&r.v, MATCH_A);
-        CHECK(r.v.a[0].sub == 7);
-    }
+    RegV r({reg(0, 100, 80, /*sub=*/7)}, /*dropped weight=*/0);
+    REQUIRE(r.v.capped == nullptr);
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
+    CHECK(r.v.a[0].sub == 7);
 }
 
 TEST_CASE("mem_seed_capped_sub: seeds sub, never csub (the mate-promotable slot)"
           * doctest::test_suite("unit/extend_csub")) {
     // The fix: the pruned-competitor estimate goes to `sub` (promotable by PE
     // pairing), and `csub` (the mate-blind tandem cap) is left untouched.
-    RegV r({reg(0, 100, 80, /*sub=*/0, /*csub=*/7)}, /*capped_w=*/30);
-    mem_seed_capped_sub(&r.v, MATCH_A);
+    RegV r({reg(0, 100, 80, /*sub=*/0, /*csub=*/7)}, /*dropped weight=*/30);
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
     CHECK(r.v.a[0].sub == 30);   // estimate landed in sub
     CHECK(r.v.a[0].csub == 7);   // csub is NOT the target -- pre-existing value preserved
 }
@@ -101,8 +105,8 @@ TEST_CASE("mem_seed_capped_sub: below the score, the estimate is used as-is"
           * doctest::test_suite("unit/extend_csub")) {
     // weight 30 * a 1 = 30 < score 80, so no clamping is needed and sub takes
     // the raw all-match bound.
-    RegV r({reg(0, 100, 80)}, /*capped_w=*/30);
-    mem_seed_capped_sub(&r.v, MATCH_A);
+    RegV r({reg(0, 100, 80)}, /*dropped weight=*/30);
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
     CHECK(r.v.a[0].sub == 30);
 }
 
@@ -118,7 +122,7 @@ TEST_CASE("mem_seed_capped_sub: clamps strictly below the region score"
     SUBCASE("weight well above score")    { w = 200; }
     SUBCASE("weight enormously above")    { w = 10000; }
     RegV r({reg(0, 100, score)}, w);
-    mem_seed_capped_sub(&r.v, MATCH_A);
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
     CHECK(r.v.a[0].sub == score - 1);
     CHECK(r.v.a[0].sub < score);
 }
@@ -134,8 +138,8 @@ TEST_CASE("mem_seed_capped_sub: clamped estimate never forces MAPQ to zero"
     base.seedcov = 60;
     int mapq_untouched = mem_approx_mapq_se(opt, &base);
 
-    RegV r({base}, /*capped_w=*/10000);
-    mem_seed_capped_sub(&r.v, opt->a);
+    RegV r({base}, /*dropped weight=*/10000);
+    mem_seed_capped_sub(&r.v, opt->a, opt->mask_level);
     int mapq_capped = mem_approx_mapq_se(opt, &r.v.a[0]);
 
     CHECK(mapq_untouched > 0);
@@ -150,8 +154,8 @@ TEST_CASE("mem_seed_capped_sub: secondary regions are left alone"
     // Only primaries (secondary < 0) carry the pruned-competitor estimate;
     // mem_mark_primary_se runs before this, and secondaries already have a
     // meaningful sub relationship to their primary.
-    RegV r({reg(0, 100, 80, /*sub=*/3, /*csub=*/0, /*secondary=*/0)}, /*capped_w=*/30);
-    mem_seed_capped_sub(&r.v, MATCH_A);
+    RegV r({reg(0, 100, 80, /*sub=*/3, /*csub=*/0, /*secondary=*/0)}, /*dropped weight=*/30);
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
     CHECK(r.v.a[0].sub == 3);
 }
 
@@ -159,13 +163,13 @@ TEST_CASE("mem_seed_capped_sub: takes the max, never lowers an existing sub"
           * doctest::test_suite("unit/extend_csub")) {
     // sub may already hold a real scored competitor. The estimate must not erase it.
     SUBCASE("existing sub is larger -> preserved") {
-        RegV r({reg(0, 100, 80, /*sub=*/50)}, /*capped_w=*/30);
-        mem_seed_capped_sub(&r.v, MATCH_A);
+        RegV r({reg(0, 100, 80, /*sub=*/50)}, /*dropped weight=*/30);
+        mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
         CHECK(r.v.a[0].sub == 50);
     }
     SUBCASE("estimate is larger -> raised") {
-        RegV r({reg(0, 100, 80, /*sub=*/10)}, /*capped_w=*/30);
-        mem_seed_capped_sub(&r.v, MATCH_A);
+        RegV r({reg(0, 100, 80, /*sub=*/10)}, /*dropped weight=*/30);
+        mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
         CHECK(r.v.a[0].sub == 30);
     }
 }
@@ -176,24 +180,81 @@ TEST_CASE("mem_seed_capped_sub: skips degenerate regions"
     // per-region bound to compare against; both are skipped rather than clamped
     // (score-1 would be nonsense for score <= 0).
     SUBCASE("empty query span") {
-        RegV r({reg(50, 50, 80, /*sub=*/1)}, /*capped_w=*/30);
-        mem_seed_capped_sub(&r.v, MATCH_A);
+        RegV r({reg(50, 50, 80, /*sub=*/1)}, /*dropped weight=*/30);
+        mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
         CHECK(r.v.a[0].sub == 1);
     }
     SUBCASE("non-positive score") {
-        RegV r({reg(0, 100, 0, /*sub=*/1)}, /*capped_w=*/30);
-        mem_seed_capped_sub(&r.v, MATCH_A);
+        RegV r({reg(0, 100, 0, /*sub=*/1)}, /*dropped weight=*/30);
+        mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
         CHECK(r.v.a[0].sub == 1);
     }
 }
 
 TEST_CASE("mem_seed_capped_sub: each primary is clamped against its own score"
           * doctest::test_suite("unit/extend_csub")) {
-    // capped_w is per-READ, but the clamp is per-REGION, so one dropped weight
+    // One dropped chain overlaps all three, but the clamp is per-REGION, so one weight
     // lands differently on regions of differing score.
-    RegV r({reg(0, 100, 80), reg(0, 100, 40), reg(0, 100, 200)}, /*capped_w=*/100);
-    mem_seed_capped_sub(&r.v, MATCH_A);
+    RegV r({reg(0, 100, 80), reg(0, 100, 40), reg(0, 100, 200)}, /*dropped weight=*/100);
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
     CHECK(r.v.a[0].sub == 79);   // clamped to its own score-1
     CHECK(r.v.a[1].sub == 39);   // clamped lower
     CHECK(r.v.a[2].sub == 100);  // under score, used as-is
+}
+
+TEST_CASE("mem_seed_capped_sub: a dropped chain is charged only to the part of the read it covers"
+          * doctest::test_suite("unit/extend_csub")) {
+    // A 150 base split read: both pieces extended, and a chain dropped over the first.
+    RegV r({reg(0, 90, 90), reg(90, 150, 60)}, bwa_tests::CappedList({{70, 0, 88}}));
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
+    CHECK(r.v.a[0].sub == 70);
+    CHECK(r.v.a[1].sub == 0);
+}
+
+TEST_CASE("mem_seed_capped_sub: the dropped piece of a split read is not its other piece's competitor"
+          * doctest::test_suite("unit/extend_csub")) {
+    // The short piece's own chain was dropped (80 + 70 bases, no other hit): the long
+    // piece is unique, so its MAPQ must be what it is with nothing dropped.
+    mem_opt_t *opt = mem_opt_init();
+    mem_alnreg_t base = reg(0, 80, 80);
+    const int unique = mem_approx_mapq_se(opt, &base);
+    RegV r({base}, bwa_tests::CappedList({{70, 80, 150}}));
+    mem_seed_capped_sub(&r.v, opt->a, opt->mask_level);
+    CHECK(mem_approx_mapq_se(opt, &r.v.a[0]) == unique);
+    free(opt);
+}
+
+TEST_CASE("mem_seed_capped_sub: each of several read parts is charged its own heaviest dropped chain"
+          * doctest::test_suite("unit/extend_csub")) {
+    // Four parts, chains dropped on three of them; list order does not matter.
+    RegV r({reg(0, 50, 50), reg(50, 100, 50), reg(100, 150, 50), reg(150, 200, 50)},
+           bwa_tests::CappedList({{20, 50, 100}, {30, 0, 50}, {45, 102, 150}, {35, 50, 99}, {25, 1, 50}}));
+    mem_seed_capped_sub(&r.v, MATCH_A, MASK_LEVEL);
+    CHECK(r.v.a[0].sub == 30);
+    CHECK(r.v.a[1].sub == 35);
+    CHECK(r.v.a[2].sub == 45);
+    CHECK(r.v.a[3].sub == 0);
+}
+
+TEST_CASE("mem_capped_weight: overlap is mask_level of the shorter span, inclusive"
+          * doctest::test_suite("unit/extend_csub")) {
+    // The chain covers [60, 100), 40 bases; the region starts at 0.
+    bwa_tests::CappedList c({{40, 60, 100}});
+    CHECK(mem_capped_weight(c.get(), 0, 79, 0.5f) == 0);    // 19 of 40
+    CHECK(mem_capped_weight(c.get(), 0, 80, 0.5f) == 40);   // 20 of 40
+    CHECK(mem_capped_weight(c.get(), 0, 80, 0.6f) == 0);
+    CHECK(mem_capped_weight(c.get(), 90, 110, 0.5f) == 40); // 10 of the region's 20
+    CHECK(mem_capped_weight(c.get(), 100, 150, 0.0f) == 0); // touching is not overlap
+    CHECK(mem_capped_weight(nullptr, 0, 100, 0.5f) == 0);
+}
+
+TEST_CASE("mem_capped_weight: a chain that was not measured counts against every span"
+          * doctest::test_suite("unit/extend_csub")) {
+    // Spans [60, 100) and, unmeasured, the next heaviest.
+    bwa_tests::CappedList c({{40, 60, 100}, {30, 0, 0}});
+    CHECK(mem_capped_weight(c.get(), 60, 100, 0.5f) == 40);
+    CHECK(mem_capped_weight(c.get(), 0, 60, 0.5f) == 30);
+    CHECK(mem_capped_weight(c.get(), 149, 150, 0.5f) == 30);
+    // No two spans overlap at a mask level above 1, but the charge stays.
+    CHECK(mem_capped_weight(c.get(), 60, 100, 1.5f) == 30);
 }

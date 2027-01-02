@@ -377,7 +377,7 @@ static int pestat_estimate(const pestat_index_t *ix, mem_opt_t *opt, std::vector
     mem_pestat_par(opt, l_pac, n, w->regs, pes, w->nthreads);
     opt->meth_prune_alt = NULL;   /* the marks go with this function */
 
-    for (int i = 0; i < n; ++i) free(w->regs[i].a);
+    for (int i = 0; i < n; ++i) mem_alnreg_v_free(&w->regs[i]);
     worker_free(*w, n_threads);
     free(w);
     kt_pool_destroy();

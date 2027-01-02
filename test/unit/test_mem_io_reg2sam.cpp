@@ -98,7 +98,7 @@ mem_alnreg_v view(std::vector<mem_alnreg_t> &regs) {
     mem_alnreg_v a;
     a.n = a.m = regs.size();
     a.a = regs.data();
-    a.capped_w = 0;
+    a.capped = NULL;
     return a;
 }
 

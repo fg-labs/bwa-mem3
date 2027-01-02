@@ -1525,22 +1525,23 @@ static inline int raw_mapq(int64_t diff, int a)
 
 /* --extend-csub (PE): estimate the pair score of a competitor pruned before
  * extension, so the pairing MAPQ raw_mapq(o - subo) reflects it. Each mate contributes
- * its pruned-competitor SE score, estimated from the dropped chain weight scaled by that
- * mate's OBSERVED per-base score rate (score/span). Note this is deliberately gentler
+ * its pruned-competitor SE score, estimated from the heaviest dropped chain that
+ * counts against its chosen region (mem_capped_weight), scaled by that region's OBSERVED
+ * per-base score rate (score/span). Note this is deliberately gentler
  * than the all-match upper bound (weight * a) that mem_seed_capped_sub uses on the SE
  * side: a pair score is the sum of two such estimates, so the generous bound would
  * overstate subo roughly twice over. The sum is clamped strictly below o, so q_pe drops
  * proportionally to a near-tie rather than being forced to 0.
  * Returns a floor for subo, or 0 to leave subo unchanged. */
-int mem_capped_pair_subo(const mem_alnreg_v a[2], const int z[2], int o)
+int mem_capped_pair_subo(const mem_alnreg_v a[2], const int z[2], int o, float mask_level)
 {
     long est = 0;
     for (int i = 0; i < 2; i++) {
-        if (a[i].capped_w <= 0 || z[i] < 0 || (size_t)z[i] >= a[i].n) continue;
+        if (a[i].capped == NULL || z[i] < 0 || (size_t)z[i] >= a[i].n) continue;
         const mem_alnreg_t *p = &a[i].a[z[i]];
         int span = p->qe - p->qb;
         if (span > 0 && p->score > 0)
-            est += (long)a[i].capped_w * p->score / span;
+            est += (long)mem_capped_weight(a[i].capped, p->qb, p->qe, mask_level) * p->score / span;
     }
     if (est <= 0) return 0;
     if (est > (long)o - 1) est = (long)o - 1;   /* clamp: never force q_pe to 0 */
@@ -2229,7 +2230,7 @@ static int mem_meth_blind_pe_prepare(const mem_opt_t *opt, const bntseq_t *bns, 
         b->orig[i] = t_blind_orig[i].data();
         b->a[i].n = b->a[i].m = a[i].n;
         b->a[i].a = t_blind_regs[i].data();
-        b->a[i].capped_w = a[i].capped_w;
+        b->a[i].capped = a[i].capped;   // borrowed
     }
     return 1;
 }
@@ -2260,18 +2261,18 @@ static void mem_meth_project_pe_run(const mem_opt_t *opt, const bntseq_t *bns, c
                                      const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2],
                                      const mem_alnreg_v sources[2],
                                      const std::vector<mem_alnreg_t> entry[2],
-                                     const int entry_capped_w[2], mem_meth_blind_pe_t *b)
+                                     mem_capped_t *const entry_capped[2], mem_meth_blind_pe_t *b)
 {
     for (int end = 0; end < 2; ++end) {
         auto &shadow = t_blind_regs[end];
-        int capped_w = entry_capped_w[end];
+        mem_capped_t *capped = entry_capped[end];   // borrowed
         std::vector<int> pc, pg;
         mem_meth_blind_prefix(s[end].meth_orig_seq, s[end].l_seq, &pc, &pg, &t_blind_query[end]);
         const blind_prepared_query_t prepared{pc, pg, t_blind_query[end]};
         if (sources[end].a) {
             mem_meth_project_regions_prepared(opt, bns, pac, s[end].l_seq, &sources[end],
                                               pc, pg, t_blind_query[end], &shadow);
-            capped_w = sources[end].capped_w;
+            capped = sources[end].capped;
         } else {
             shadow = entry[end];
             for (auto &r : shadow)
@@ -2291,7 +2292,7 @@ static void mem_meth_project_pe_run(const mem_opt_t *opt, const bntseq_t *bns, c
         }
         for (auto &r : shadow) r.sub_n = 0;
         shadow.resize(mem_sort_dedup_patch(opt, NULL, NULL, NULL, (int)shadow.size(), shadow.data()));
-        b->a[end] = {shadow.size(), shadow.size(), shadow.data(), capped_w};
+        b->a[end] = {shadow.size(), shadow.size(), shadow.data(), capped};
     }
     int shadow_flag;
     b->paired = mem_pair_decide(opt, bns, pac, pes, id, s, b->a, b->n_pri,
@@ -2380,7 +2381,6 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
                            const blind_reprice_ctx_t *rp)
 {
     extern int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
-    extern void mem_seed_capped_sub(mem_alnreg_v *a, int match_a);
     extern int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a);
     int i, j, o, subo, n_sub, extra_flag = 1;
     n_pri[0] = mem_mark_primary_se(opt, a[0].n, a[0].a, id<<1|0);
@@ -2393,8 +2393,8 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
 
     /* --extend-csub: seed each end's primary competitor score from the chains the
      * cap/gate dropped, before pairing/MAPQ below reads csub. No-op when off. */
-    mem_seed_capped_sub(&a[0], opt->a);
-    mem_seed_capped_sub(&a[1], opt->a);
+    mem_seed_capped_sub(&a[0], opt->a, opt->mask_level);
+    mem_seed_capped_sub(&a[1], opt->a, opt->mask_level);
 
     if (trace && opt->alt_lift)
         for (int end = 0; end < 2; ++end)
@@ -2425,7 +2425,7 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
     // wide so that overflow cannot turn an inferior pair into a proper pair.
     score_un = (int64_t)a[0].a[0].score + a[1].a[0].score - opt->pen_unpaired;
     int64_t subo_wide = subo > score_un? subo : score_un;
-    if (opt->extend_csub) { int fl = mem_capped_pair_subo(a, z, o); if (fl > subo_wide) subo_wide = fl; }
+    if (opt->extend_csub) { int fl = mem_capped_pair_subo(a, z, o, opt->mask_level); if (fl > subo_wide) subo_wide = fl; }
     {
         /* Meth PE MAPQ hardening (dragmap-style, cf. minibwa r404): fold each
          * end's SECOND-best single-end hit into the pair MAPQ so a repeat on
@@ -2496,11 +2496,11 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
 
 /* --alt-project under --meth-mapq conversion-blind: what the rescue half (mem_pe_rescue_apply)
  * hands the pairing half (mem_pe_pair_finish) for the paired source shadow
- * (mem_meth_project_pe_run): whether this pair runs it, and each end's entry capped weight. An
+ * (mem_meth_project_pe_run): whether this pair runs it, and each end's dropped chains (borrowed). An
  * ALT-free end's entry regions are kept in t_project_entry. */
 struct mem_meth_project_pe_ctx_t {
     bool projection = false;
-    int capped_w[2] = {0, 0};
+    mem_capped_t *capped[2] = {NULL, NULL};
 };
 static thread_local std::vector<mem_alnreg_t> t_project_entry[2];
 
@@ -2538,7 +2538,7 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
     // An ALT-free end still needs SOURCE repricing, before real rescue can dedup it.
     pctx->projection = projection;
     for (int end = 0; end < 2; ++end) {
-        pctx->capped_w[end] = a[end].capped_w;
+        pctx->capped[end] = a[end].capped;
         t_project_entry[end].clear();
         if (projection && !sources[end].a && a[end].n)
             t_project_entry[end].assign(a[end].a, a[end].a + a[end].n);
@@ -2679,7 +2679,7 @@ static void mem_pe_pair_finish(const mem_opt_t *opt, const bntseq_t *bns,
             }
         }
         if (any_mapq && projection) {
-            mem_meth_project_pe_run(opt, bns, pac, pes, id, s, sources, t_project_entry, pctx->capped_w, blind);
+            mem_meth_project_pe_run(opt, bns, pac, pes, id, s, sources, t_project_entry, pctx->capped, blind);
         } else if (any_mapq) mem_meth_blind_pe_run(opt, bns, pac, pes, id, s, blind);
     }
     if (!paired) {
@@ -3027,6 +3027,7 @@ static mem_alnreg_v mem_alnreg_v_copy(const mem_alnreg_v &v)
     mem_alnreg_v c = v;
     c.m = v.n;
     c.a = NULL;
+    c.capped = mem_capped_copy(v.capped);
     if (v.n) {
         c.a = (mem_alnreg_t *) malloc(v.n * sizeof(mem_alnreg_t));
         xassert(c.a != NULL, "out of memory: lazy score2 snapshot");
@@ -3105,8 +3106,8 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             lazy->q.push_back(snap);
             if (g_rescue_prune_stats.on) t_rescue_prune_stats.lazy_pairs++;
         } else {
-            free(snap.a[0].a);
-            free(snap.a[1].a);
+            mem_alnreg_v_free(&snap.a[0]);
+            mem_alnreg_v_free(&snap.a[1]);
         }
     }
     return n;
@@ -3337,13 +3338,13 @@ void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *
             mem_pe_pair_finish(opt, bns, pac, pes, e.id, e.s, w, n_pri, z, q_se, &extra_flag, &paired, NULL,
                                NULL, NULL);
             mem_pe_emit(opt, bns, pac, pes, e.s, w, n_pri, z, q_se, extra_flag, paired, e.oa, NULL);
-            free(w[0].a);
-            free(w[1].a);
+            mem_alnreg_v_free(&w[0]);
+            mem_alnreg_v_free(&w[1]);
             if (lz->noted.size() > noted0) {   // read one still pending: next round
                 mem_alt_primary_demoted_unmark(mem_alt_primary_demoted_thread() - demoted0);
                 lz->q.push_back(e);
             }
-            else { free(e.a[0].a); free(e.a[1].a); }
+            else { mem_alnreg_v_free(&e.a[0]); mem_alnreg_v_free(&e.a[1]); }
         }
         q.clear();   // its entries' arrays are freed or now owned by lz->q
     }

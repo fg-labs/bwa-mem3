@@ -1859,9 +1859,9 @@ TEST_CASE("mem_alt_drop_unlifted: the OA region needs -T and ties break by posit
 
 // The OA:Z candidate lives in a side array allocated only under --alt-project
 // primary, not in mem_alnreg_v: that vector is one slot per read in every mode,
-// so it must stay at its 32 bytes (n, m, a, capped_w).
+// so it must stay at its 32 bytes (n, m, a, capped).
 TEST_CASE("mem_alnreg_v carries no per-mode payload" * doctest::test_suite("unit/alt_lift")) {
-    static_assert(sizeof(mem_alnreg_v) == 2 * sizeof(size_t) + sizeof(mem_alnreg_t *) + sizeof(int) + 4,
+    static_assert(sizeof(mem_alnreg_v) == 2 * sizeof(size_t) + sizeof(mem_alnreg_t *) + sizeof(mem_capped_t *),
                   "mem_alnreg_v grew");
     CHECK(sizeof(mem_alnreg_v) == 32);
 }

@@ -46,6 +46,18 @@
 #                                              240 - 8 + 3 = 235 <= 240 - 5
 #   j41    ctg1:501-541, then ctg1:542-841 with every base replaced (A by C,
 #          C by G, G by T, T by A): a 41-base seed, then 300 mismatches
+#   split  ctg1:1001-1080 + ctg2:3001-3075, both unique: 80M75S, AS 80; ctg1:1081
+#          and ctg2:3000 differ from the read there, so neither piece runs on
+#   splitR reverse complement of split         the same record, FLAG 16
+#   tie    ctg1:3102-3181 + ctg2:3001-3075: the first piece lies in block S, so
+#          it has a weaker second chain on the same bases, in ctg2's copy of S
+#   part   ctg1:1001-1150, mm at 16, 33, 50, 67, on a reference of ctg1, part of
+#          ctg2 and a contig k that holds the read's first 90 bases exactly
+#          between unrelated ones. True locus: 150M AS 130, seeds 68-150. k:
+#          90M60S AS 90. partR: its reverse complement
+#   apart  ctg1:2501-2650, mm at 18, 36, 54, 72, 90; k holds its first 68 bases.
+#          True locus: 150M AS 125, seeds 91-150. k: 68M82S AS 68. apartR:
+#          its reverse complement
 #
 # Checks:
 #   -B        -B 6: mm AS 99 - 6 = 93, 100M, NM 1. -B 128 (the largest
@@ -97,6 +109,23 @@
 #             secondary record, ctg2:2101 100M NM 5 AS 75, beside the primary
 #             ctg1:3101 100M NM 0 AS 100, and inR's two other
 #             copies as secondaries (primary and secondaries the three copies).
+#   --fast    drops split's 75-base chain before extension (75 < 0.95 * 80). That
+#             chain covers the other part of the read, so it is no competitor of
+#             the 80-base piece, which stays unique: MAPQ 60 and XS 0, as with
+#             the chain never seen, for single-end reads and for pairs (whose
+#             mates are unique on another contig, so they do not pair).
+#             Charging it would give sub 75: XS 75 and MAPQ
+#             int(6.02 * 5 * (3 / ln 80)^2 + .499) = 14. tie's second chain
+#             is dropped too and covers the same bases, so it is charged: XS 19,
+#             its weight (one 19-base run between ctg2's substitutions). MAPQ
+#             stays 60, as it takes a competitor of at least 19 for granted.
+#             part and apart: the gate keeps only k's chain (true chains 83 and
+#             60, k's 90 and 68; 83 < 85, 60 < 64), so both are reported
+#             clipped at the wrong locus. The true locus aligns end to end, so
+#             its dropped chain counts although its seeds overlap part's
+#             alignment by only 23 bases and apart's not at all: XS 83 and 60,
+#             MAPQ int(6.02 * 7 * (3 / ln 90)^2 + .499) = 19 and
+#             int(6.02 * 8 * (3 / ln 68)^2 + .499) = 24.
 #   -x        intractg (-B 9 -O 16): mm AS 90, c5f 3S97M (97 - 9 + 2 = 90 <=
 #             92); pacbio (-B 1 -O 1 -E 1 -L 0): mm AS 98, c5f 100M AS 98.
 #   tiers     every SAM above is byte-identical across tiers (@PG aside).
@@ -231,6 +260,13 @@ if [[ $placed != yes ]]; then
     exit 1
 fi
 
+split="$(seq_at ctg1 1001 80)$(seq_at ctg2 3001 75)"
+tie="$(seq_at ctg1 3102 80)$(seq_at ctg2 3001 75)"
+if [[ "$(seq_at ctg1 1081 1)" == "${split:80:1}" || "$(seq_at ctg2 3000 1)" == "${split:79:1}" ]]; then
+    echo "FAIL: mem_extend_cli: split's pieces run past their junction on this reference" >&2
+    exit 1
+fi
+
 # The 10-base deletion has one placement only if it cannot shift by one.
 if [[ "$(seq_at ctg1 1360 1)" == "$(seq_at ctg1 1370 1)" || "$(seq_at ctg1 1361 1)" == "$(seq_at ctg1 1371 1)" ]]; then
     echo "FAIL: mem_extend_cli: the w10 deletion is not uniquely placed on this reference" >&2
@@ -253,6 +289,48 @@ fi
     mem_cli_fq l250 "$l250"
     mem_cli_fq j41 "$j41"
 } > "$work/reads.fq"
+
+# --fast on split reads: single-end, and as pairs whose mate lies on ctg3.
+{
+    mem_cli_fq split "$split"
+    mem_cli_fq splitR "$(dna_revcomp "$split")"
+    mem_cli_fq tie "$tie"
+} > "$work/split.fq"
+{
+    mem_cli_fq split "$(seq_at ctg3 1001 100)"
+    mem_cli_fq splitR "$(seq_at ctg3 1201 100)"
+    mem_cli_fq tie "$(seq_at ctg3 1801 100)"
+} > "$work/split.mate.fq"
+
+# --fast on reads placed at the wrong locus: part and apart (see the header).
+part="$(mutate "$(seq_at ctg1 1001 150)" 16 33 50 67)"
+apart="$(mutate "$(seq_at ctg1 2501 150)" 18 36 54 72 90)"
+k_part_next="$(seq_at ctg3 1001 1)"
+k_apart_next="$(seq_at ctg3 1802 1)"
+if [[ "$k_part_next" == "${part:90:1}" || "$k_apart_next" == "${apart:68:1}" ]]; then
+    echo "FAIL: mem_extend_cli: contig k matches part or apart past the copied bases on this reference" >&2
+    exit 1
+fi
+wref="$work/wrong.fa"
+{
+    printf '>ctg1\n%s\n' "$(seq_at ctg1 1 5000)"
+    printf '>k\n%s%s%s%s%s\n' "$(seq_at ctg3 1 300)" "${part:0:90}" "$(seq_at ctg3 1001 300)" \
+        "${apart:0:68}" "$(seq_at ctg3 1802 300)"
+    printf '>ctg2\n%s\n' "$(seq_at ctg2 1 900)"
+} > "$wref"
+mem_cli_index "$wref"
+{
+    mem_cli_fq part "$part"
+    mem_cli_fq partR "$(dna_revcomp "$part")"
+    mem_cli_fq apart "$apart"
+    mem_cli_fq apartR "$(dna_revcomp "$apart")"
+} > "$work/wrong.fq"
+{
+    mem_cli_fq part "$(seq_at ctg2 101 100)"
+    mem_cli_fq partR "$(seq_at ctg2 301 100)"
+    mem_cli_fq apart "$(seq_at ctg2 501 100)"
+    mem_cli_fq apartR "$(seq_at ctg2 701 100)"
+} > "$work/wrong.mate.fq"
 
 # Every run: a name and its options, run on reads.fq under each tier.
 runs=(
@@ -383,9 +461,42 @@ for tier in $(mem_cli_tiers); do
     expect_primary "$tier: -x pacbio" "$(s pacbio)" mm "0 ctg1 1001 100M 98"
     expect_primary "$tier: -x pacbio" "$(s pacbio)" c5f "0 ctg1 401 100M 98"
 
+    # --fast: a dropped chain counts against an alignment's MAPQ unless it is shown to align to
+    # another part of the read.
+    mem_cli_mem "$tier" "$work/splitse.$tier.sam" --fast "$ref" "$work/split.fq"
+    mem_cli_mem "$tier" "$work/splitpe.$tier.sam" --fast "$ref" "$work/split.fq" "$work/split.mate.fq"
+    mem_cli_mem "$tier" "$work/wrongse.$tier.sam" --fast "$wref" "$work/wrong.fq"
+    mem_cli_mem "$tier" "$work/wrongpe.$tier.sam" --fast "$wref" "$work/wrong.fq" "$work/wrong.mate.fq"
+    # <layout> <end of the pair, "" single-end> <FLAG of a forward R1> <of a reverse one>.
+    for layout in "se  0 16" "pe 1 65 81"; do
+        end=""
+        [[ $layout == pe* ]] && end=1
+        # shellcheck disable=SC2086 # the fields are word-split on purpose
+        set -- $layout
+        fwd="${*: -2:1}"
+        rev="${*: -1}"
+        # expect_fast <sam> <qname> <"FLAG POS CIGAR MAPQ AS XS">
+        expect_fast() {
+            rec="$(mem_cli_primary "$(s "$1")" "$2" "$end")"
+            mem_cli_expect "$tier: --fast $1 $2 FLAG RNAME POS CIGAR MAPQ AS XS" "$3" \
+                "$(mem_cli_col "$rec" 2) $(mem_cli_col "$rec" 3) $(mem_cli_col "$rec" 4) $(mem_cli_col "$rec" 6) $(mem_cli_col "$rec" 5) $(mem_cli_tag "$rec" AS) $(mem_cli_tag "$rec" XS)"
+        }
+        expect_fast "split$1" split "$fwd ctg1 1001 80M75S 60 80 0"
+        expect_fast "split$1" splitR "$rev ctg1 1001 80M75S 60 80 0"
+        expect_fast "split$1" tie "$fwd ctg1 3102 80M75S 60 80 19"
+        expect_fast "wrong$1" part "$fwd k 301 90M60S 19 90 83"
+        expect_fast "wrong$1" partR "$rev k 301 90M60S 19 90 83"
+        expect_fast "wrong$1" apart "$fwd k 691 68M82S 24 68 60"
+        expect_fast "wrong$1" apartR "$rev k 691 68M82S 24 68 60"
+    done
+
     if [[ -z $first_tier ]]; then
         first_tier="$tier"
     else
+        for name in splitse splitpe wrongse wrongpe; do
+            mem_cli_same_file "$name SAM identical, $first_tier vs $tier" \
+                "$work/$name.$first_tier.sam" "$work/$name.$tier.sam"
+        done
         for run in "${runs[@]}"; do
             name="${run%%|*}"
             mem_cli_same_file "$name SAM identical, $first_tier vs $tier" \

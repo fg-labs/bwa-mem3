@@ -1041,6 +1041,12 @@ jobs:
         if: matrix.os == 'ubuntu-24.04-arm'
         run: BWA_MEM3=./bwa-mem3 bash test/regression/mem_extend_cli.sh
 
+      - name: MAPQ charge for chains dropped before extension (each SIMD tier)
+        # mem --fast on reads placed at the wrong locus and on split reads; neon
+        # here, avx2 and avx512bw in canonical-regressions.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: BWA_MEM3=./bwa-mem3 bash test/regression/dropped_chain_mapq.sh
+
       - name: mem CLI pairing and mate rescue (hand-derived records, each SIMD tier)
         # mem_cli_basics.sh's approach applied to mate rescue, the insert-size
         # options and estimate, -K and -j; neon here, avx2 and avx512bw in
@@ -2750,6 +2756,12 @@ jobs:
         # neon.
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/mem_extend_cli.sh
 
+      - name: MAPQ charge for chains dropped before extension (each SIMD tier)
+        # mem --fast on reads placed at the wrong locus and on split reads, under
+        # avx2 and, where the runner has it, avx512bw; the Linux ARM64 row runs it
+        # under neon.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/dropped_chain_mapq.sh
+
       - name: mem CLI pairing and mate rescue (hand-derived records, each SIMD tier)
         # Mate rescue, the insert-size options and estimate, -K and -j, by hand
         # on the same reference, under avx2 and, where the runner has it,
@@ -3706,6 +3718,14 @@ jobs:
             make -C test CXX=clang++-19 bwtseed_lockstep_parity_test smem_lockstep_parity_test
           (cd test && ./bwtseed_lockstep_parity_test fixtures/phix.fa)
           (cd test && ./smem_lockstep_parity_test fixtures/phix.fa)
+          # A read's list of dropped chains is copied to its duplicates and
+          # freed once per read; a double free or a read past its end may change
+          # no output byte, so run the --dedup-reads regression (its --fast leg
+          # has such lists) against the asan binary too.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          DEDUP_READS_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          DEDUP_READS_WORK_DIR=/tmp/dedup-reads-asan \
+          bash test/regression/dedup_reads_byte_identity.sh
           # The pre-load input check returns early from mem; run its
           # regression against the asan binary so a memory error on that
           # return, or in the -p / URL / `<cmd` legs, fails the job.

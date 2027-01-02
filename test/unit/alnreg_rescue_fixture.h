@@ -125,7 +125,7 @@ struct RescueList {
     RescueList(const std::vector<mem_alnreg_t> &init, bool state, int index_min_regs)
         : with_state(state), index_min(index_min_regs), ref(init) {
         v.n = v.m = init.size();
-        v.capped_w = 0;
+        v.capped = NULL;
         v.a = static_cast<mem_alnreg_t *>(malloc(sizeof(mem_alnreg_t) * (init.size() + 1)));
         if (!init.empty()) memcpy(v.a, init.data(), sizeof(mem_alnreg_t) * init.size());
         const mem_rescue_dedup_state_t s0 = MEM_RESCUE_DEDUP_STATE_INIT;

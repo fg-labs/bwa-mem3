@@ -342,7 +342,7 @@ compat_err "mutually exclusive" --compat=bwa-mem2 --extend-csub --max-extend-cha
 # IS an error now, regardless of --extend-tie-floor.
 compat_ok --compat=bwa-mem2 --extend-tie-floor=1
 compat_err "mutually exclusive" --compat=bwa-mem2 --extend-tie-floor=1 --max-extend-chains=5
-# --extend-csub alone, with no cap active to ever populate capped_w, is also a
+# --extend-csub alone, with no cap active to ever drop a chain, is also a
 # no-op.
 compat_ok --compat=bwa-mem2 --extend-csub
 # An explicit off-state value resolves to the byte-identical default, so it must
