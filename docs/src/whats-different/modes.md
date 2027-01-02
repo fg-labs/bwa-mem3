@@ -143,7 +143,8 @@ band and the full-window SW costs Graviton4 (NEON) ~10 % CPU; see
 The matrix `--fast` figures on this page come from one auditable scope: the
 [benchmark](../performance/benchmarks.md) release-validation matrix — five real
 cells (`wgs-5M` for WGS, `panel-twist-5M` for the high-depth amplicon panel, and `wes-5M` at
-5 M reads each, plus `hic-1M` and `sbx-1M` at 1 M reads), run across every SIMD tier bwa-mem3
+5 M read pairs each, plus `hic-1M` at 1 M read pairs and `sbx-1M` at about 1 M single-end
+reads), run across every SIMD tier bwa-mem3
 ships (AVX2 `c6a`, AVX-512 `c7a`/`c7i`,
 NEON `c7g`/`c8g`; methylation on `m7i`), each a `.4xlarge` (16-vCPU) host at `-t 16` with the
 per-batch size pinned to `-K 160000000` (160 M bases, the historical `chunk_size × 16` default)

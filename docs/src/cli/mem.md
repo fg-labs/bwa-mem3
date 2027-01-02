@@ -1448,9 +1448,11 @@ high-confidence placement is unaffected. For the placement/mismap validation, se
 
 #### `-h INT[,INT]` — secondary alignment reporting
 
-If there are fewer than `INT` hits with score exceeding `FLOAT` (see `-z`)
-times the maximum score, all of them are output in the `XA` auxiliary tag.
-The second integer is a hard cap on the number of XA entries. Defaults: 5, 200.
+For each reported alignment, counts the other hits that score at least `FLOAT` (see `-z`)
+times as much as it does. All of them are output in its `XA` auxiliary tag, or none if there
+are more than the limit. The first integer is the limit when no counted hit is on an ALT
+contig, and the second is the limit when at least one is. Defaults: 5, 200. A single value
+sets both. Nothing is output above the second value, even when it is the smaller.
 Each value must be in `0..2147483647`.
 
 #### `-z FLOAT` — secondary score fraction
