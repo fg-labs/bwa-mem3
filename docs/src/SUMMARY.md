@@ -42,6 +42,8 @@
   - [index](cli/index-cmd.md)
   - [convert-index](cli/convert-index.md)
   - [mem](cli/mem.md)
+    - [`--compat`: byte-identical output](cli/mem-compat.md)
+    - [`--alt-project`: ALT projection](cli/mem-alt-project.md)
   - [shm](cli/shm.md)
   - [re-sa](cli/re-sa.md)
   - [tsa16](cli/tsa16.md)
