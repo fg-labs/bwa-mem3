@@ -119,7 +119,7 @@ The exhaustive per-PR record is git history and the [GitHub PR list](https://git
   (`--alt-project primary`). Neither upstream can do this
   ([#775](https://github.com/fg-labs/bwa-mem3/pull/775)); it is a hard error with
   `--compat` (overridable via `--compat-allow-divergent`). See
-  [CLI → mem `--alt-project`](../cli/mem.md#--alt-project-mode--let-alt-haplotypes-decide-placement).
+  [CLI → mem `--alt-project`](../cli/mem-alt-project.md).
 
 - **`bwa-mem3 pestat` and `mem --insert-size-file FILE`** ([#970](https://github.com/fg-labs/bwa-mem3/pull/970); opt-in, default off):
   `pestat` estimates the paired-end insert-size distribution once, from a

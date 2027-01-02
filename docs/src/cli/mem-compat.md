@@ -1,7 +1,10 @@
 # `--compat=TARGET` — byte-identical output for another aligner
 
-Shapes bwa-mem3's output so it is byte-for-byte identical to another aligner's.
-`--compat` takes a required target:
+Off by default. `--compat` shapes bwa-mem3's output to match another aligner's.
+With `--compat=bwa-mem2` or `--compat=bwa-mem`, alignment records are
+byte-identical to bwa-mem2 v2.2.1 or bwa 0.7.19 when both runs use the same `-t`
+and `-K`. The `@PG` header line still differs, and records can differ in
+[some cases](#compat-exceptions). `--compat` takes a required target:
 
 | target | meaning |
 |---|---|
@@ -69,7 +72,7 @@ target](#compat-exceptions).
 The correctness fixes marked "also under `--compat`" in the
 [changes catalog](../whats-different/correctness.md#changes-catalog) apply
 under both targets too, each on the input its row names. One concerns
-ordinary input, interleaved [`-p`](#-p--smart-pairing) input that holds both
+ordinary input, interleaved [`-p`](mem.md#-p--smart-pairing) input that holds both
 pairs and unpaired reads (see
 [`-p` split a pair at a batch boundary](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971)).
 
@@ -142,14 +145,14 @@ Notes and caveats:
   `--compat`, because the upstream has no such knob and so cannot reproduce the
   output at any setting: `--smem-dedup`, `--adaptive-band`, `--max-extend-chains`,
   `--min-ext-len`, `--extend-tie-frac`, `--rescue-kmer`,
-  [`--max-rescue-window`](#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical),
+  [`--max-rescue-window`](mem.md#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical),
   `--supp-rep-hard-cap`, `--seed-order`, `--chunk-cap`,
-  [`--proper-pair-from-emitted`](#--proper-pair-from-emitted--derive-flag-0x2-from-the-emitted-alignment),
-  [`--tie-break name`](#--tie-break-str--what-seeds-equal-score-tie-breaks),
-  [`--alt-project`](#--alt-project-mode--let-alt-haplotypes-decide-placement)
-  and an [`--insert-size-file`](#--insert-size-file-file--insert-size-distribution-from-pestat)
+  [`--proper-pair-from-emitted`](mem.md#--proper-pair-from-emitted--derive-flag-0x2-from-the-emitted-alignment),
+  [`--tie-break name`](mem.md#--tie-break-str--what-seeds-equal-score-tie-breaks),
+  [`--alt-project`](mem-alt-project.md)
+  and an [`--insert-size-file`](mem.md#--insert-size-file-file--insert-size-distribution-from-pestat)
   that `-I` cannot express (that option says which files it can).
-  [`--md none`](#--md-str--which-md-tag-to-write) is refused the same way: it
+  [`--md none`](mem.md#--md-str--which-md-tag-to-write) is refused the same way: it
   changes no alignment, but both upstreams always write `MD`.
   The error names the offending flags (`--compat and these levers are mutually
   exclusive: ...`). Pass **`--compat-allow-divergent`** to downgrade
@@ -189,7 +192,7 @@ Notes and caveats:
   policy is proof-based: a target keeps every optimization that is byte-identical
   by construction or proven inside a code-enforced envelope, and drops only
   output shaping. The
-  [contained-seed extension skip](#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip)
+  [contained-seed extension skip](mem.md#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip)
   is byte-identical to the reference extension path by construction (the
   argument is described there), so it stays on under both
   targets and keeps its speedup. It is not a guarded lever: `--compat
@@ -228,14 +231,14 @@ Notes and caveats:
   An `-H`
   path that cannot be opened is an error under `--compat` as everywhere else
   ([#1015](https://github.com/fg-labs/bwa-mem3/pull/1015); see
-  [`-H`](#-h-strfile--extra-header-lines)).
+  [`-H`](mem.md#-h-strfile--extra-header-lines)).
 - **Paired files with different read counts are an error on every target.**
   Both upstreams warn and exit 0 with the pairs read so far; bwa-mem3 exits 1
-  under `--compat` too (see [Read inputs](#read-inputs) and
+  under `--compat` too (see [Read inputs](mem.md#read-inputs) and
   [Equivalence](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
   Input with equal read counts that reads without error is unaffected.
 - **SAM, BAM and CRAM read input is an error on every target**, where both
-  upstreams read it as FASTQ (see [Read inputs](#read-inputs)).
+  upstreams read it as FASTQ (see [Read inputs](mem.md#read-inputs)).
 - **Non-`--meth` only; combining them is a hard error**
   (`--compat is not supported with --meth`). Neither target has a bisulfite
   mode, so byte-identity is undefined under `--meth`, which also emits
@@ -278,7 +281,7 @@ amplicon, bacterial, and test fixtures — where contig 0 is immediately mappabl
 See [Equivalence with bwa-mem2 → Byte-identical output
 (`--compat`)](../whats-different/equivalence.md#byte-identical-output---compat).
 
-##### Where `--compat` output differs from its target {#compat-exceptions}
+## Where `--compat` output differs from its target {#compat-exceptions}
 
 `--compat` output can differ from its target when a lever is forced with
 `--compat-allow-divergent` or `-H` carries an `@HD` (both warn, see the notes
@@ -294,8 +297,15 @@ one. A sum that reaches its limit wraps: the score may not be exact, and output
 can differ at any insertion gap open. Mate rescue at an effective `-B 128`,
 where bwa's 8-bit rescue stops early, can differ too, and bwa-mem3
 also keeps a number of upstream bug fixes under every target. One of those
-concerns ordinary input, interleaved [`-p`](#-p--smart-pairing) input that holds
+concerns ordinary input, interleaved [`-p`](mem.md#-p--smart-pairing) input that holds
 both pairs and unpaired reads; the others change output only on unusual input or
 scoring. [Equivalence → Where `--compat`
 output differs from its target](../whats-different/equivalence.md#compat-exceptions)
 is the full record, with the measurement.
+
+---
+
+**See also:**
+[CLI Reference — mem](mem.md) ·
+[Alignment modes](../whats-different/modes.md) ·
+[Equivalence with bwa-mem2](../whats-different/equivalence.md)

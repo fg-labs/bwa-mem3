@@ -37,16 +37,16 @@ bwa-mem3 mem -t 16 --alt-project primary \
 Models and filters trained on ordinary alignments may need reevaluation or
 retraining on projected alignments.
 
-- Neither mode can be combined with [`-j`](#-j--treat-alt-contigs-as-primary).
+- Neither mode can be combined with [`-j`](mem.md#-j--treat-alt-contigs-as-primary).
 - Both modes support `--meth`, including default genomic EM-seq with
   conversion-blind MAPQ; see [methylation ALT projection](#methylation-alt-projection).
 - It deviates from both upstreams
   ([#775](https://github.com/fg-labs/bwa-mem3/pull/775)), so it is a **hard error** with
-  [`--compat`](#--compattarget--byte-identical-output-for-another-aligner)
+  [`--compat`](mem-compat.md)
   (overridable via `--compat-allow-divergent`).
 - When on, the startup log reports how many ALT contigs lift.
 
-##### ALT projection output
+## ALT projection output
 
 A lifted read is written on the primary assembly, aligned to the primary
 reference at the lifted position with a band at least as wide as the ALT's
@@ -99,7 +99,7 @@ record's source ALT, a contig the header does not list.
 
 Because the dropped hits no longer compete, the rest of a `primary` run can
 differ from `keep-alt` as well: `pa:f:` is never written, the `XA` cap is
-[`-h`](#-h-intint--secondary-alignment-reporting)'s first value (as on an index
+[`-h`](mem.md#-h-intint--secondary-alignment-reporting)'s first value (as on an index
 without ALT contigs), and the insert-size estimate and mate rescue no longer see
 ALT hits. A read whose best match is an ALT region excluded by
 `--alt-project-exclude-bed` is unmapped if its own primary-assembly hits score
@@ -107,7 +107,7 @@ below `-T` (unless, paired, pairing writes it at a hit that pairs with its
 mate's, as above). The excluded ALT stays in the index, so this can happen to
 more reads than with an index built without it.
 
-##### ALT projection placement caveats
+## ALT projection placement caveats
 
 Projection checks whether the `.alt` alignment describes an interval, not
 whether it names the correct biological locus. An ALT placed at the wrong copy
@@ -124,7 +124,7 @@ Informative mate sequence can resolve some cases, but a larger gap can also
 discard useful haplotype evidence. Validate how the reference represents
 competing haplotypes as well as each ALT's placement.
 
-##### Which `.alt` lines lift
+## Which `.alt` lines lift
 
 `--alt-project` needs a `.alt` sidecar whose lines carry alignments (RNAME, POS,
 CIGAR). A usable line is a primary alignment (no FLAG `0x4`, `0x100` or `0x800`)
@@ -142,7 +142,7 @@ for example) lifts each hit to its own contig's locus, and reads that match an
 allele best are written there instead of on the allele contig. HLA typing that
 reads hits on the allele contigs needs a run without `--alt-project`.
 
-##### Methylation ALT projection
+## Methylation ALT projection
 
 Both `primary` and `keep-alt` accept `--meth` without changing its scoring or
 MAPQ defaults. For genomic EM-seq, this command keeps conversion-blind MAPQ:
@@ -207,7 +207,7 @@ an inferred insert model for other pairs. A mixed ALT/ALT-free pair is repriced
 on both ends and has no identity guarantee. Whole-genome cost and biological
 accuracy of methylation projection have not been measured.
 
-##### ALT projection rules (reference)
+## ALT projection rules (reference)
 
 - **Lift.** The hit's reference interval is mapped through that ALT's `.alt`
   CIGAR (FLAG 16 flips the strand). It keeps its score and query span. A hit is
@@ -217,7 +217,7 @@ accuracy of methylation projection have not been measured.
   least half of it lies in aligned bases, and the alignment to the primary can
   follow the ALT's insertions and deletions inside it. The widest they shift it
   off its diagonal (its excursion) must be at most the band width
-  [`-w`](#scoring), at most 1022 bases whatever `-w` is (the most a hit can
+  [`-w`](mem.md#-w-int--band-width), at most 1022 bases whatever `-w` is (the most a hit can
   carry; this caps the excursion, not the band), and at most the band the
   re-alignment will use. That band is capped by the hit's length, as for any
   re-alignment: at the default `-A`/`-O`/`-E`, about 35 bases for a 150 bp hit
@@ -266,7 +266,7 @@ accuracy of methylation projection have not been measured.
   primary assembly when that mate is on it, lifted or not, and on the ALT contig
   when the mate's hit stayed there.
 
-#### `--alt-project-exclude-bed FILE` — restrict which `.alt` alignments lift
+## `--alt-project-exclude-bed FILE` — restrict which `.alt` alignments lift
 
 Off by default. With `--alt-project`, an otherwise usable `.alt` line is not
 used for projection when its primary footprint overlaps an interval in `FILE`
@@ -335,7 +335,7 @@ can share contig names. Accuracy evidence for one validated BED and reference
 does not carry over to an arbitrary BED, reference or `.alt`; validate a new
 combination on independent data before relying on it.
 
-#### `--alt-project-min-gap INT` — experimental cross-locus ambiguity guard
+## `--alt-project-min-gap INT` — experimental cross-locus ambiguity guard
 
 Default 0 (disabled). Requires `--alt-project`, even when explicitly set to 0.
 For a positive value, an otherwise eligible lift must score **more than**
@@ -369,7 +369,7 @@ larger gap can suppress useful haplotype placements as well as ambiguous ones.
 Validate both errors and true-positive retention on independent data before
 selecting a value.
 
-##### ALT projection tracing and the pair-gap experiment
+## ALT projection tracing and the pair-gap experiment
 
 For read-level debugging, set `BWAMEM3_ALT_PROJECT_TRACE` to an exact QNAME or
 comma-separated QNAMEs. With `--alt-project`, stderr reports tab-separated
@@ -411,3 +411,10 @@ alignment scores. Ordinary selected pairs, single-end reads, and unpaired
 fallbacks receive no extra cap. It is a development experiment, not a calibrated
 mapping-error probability or a validated accuracy improvement. A lower MAPQ can
 remove useful evidence from downstream callers even when placement is unchanged.
+
+---
+
+**See also:**
+[CLI Reference — mem](mem.md) ·
+[Methylation Reference — Flags](../methylation/flags.md#alt-projection-and-conversion-blind-mapq) ·
+[Equivalence with bwa-mem2](../whats-different/equivalence.md)

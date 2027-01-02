@@ -28,6 +28,17 @@ enable = true
 # top-level entries instead of rendering all ~60 child pages at once.
 level = 0
 
+# Sections that moved off the `mem` page. Each old deep link is sent to the section's new page;
+# mdBook does this in the browser, since a server never sees the part of a URL after `#`.
+[output.html.redirect]
+"/cli/mem.html#compat-exceptions" = "mem-compat.html#compat-exceptions"
+"/cli/mem.html#alt-projection-output" = "mem-alt-project.html#alt-projection-output"
+"/cli/mem.html#alt-projection-placement-caveats" = "mem-alt-project.html#alt-projection-placement-caveats"
+"/cli/mem.html#which-alt-lines-lift" = "mem-alt-project.html#which-alt-lines-lift"
+"/cli/mem.html#methylation-alt-projection" = "mem-alt-project.html#methylation-alt-projection"
+"/cli/mem.html#alt-projection-rules-reference" = "mem-alt-project.html#alt-projection-rules-reference"
+"/cli/mem.html#alt-projection-tracing-and-the-pair-gap-experiment" = "mem-alt-project.html#alt-projection-tracing-and-the-pair-gap-experiment"
+
 [output.html.playground]
 editable = false
 runnable = false

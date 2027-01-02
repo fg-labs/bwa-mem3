@@ -312,7 +312,7 @@ inputs; projected reads can change an inferred model for other pairs. Mixed
 pairs have no identity guarantee. Existing CPU and methylation-bias measurements
 on this page did not measure methylation ALT projection; no whole-genome cost or
 biological-accuracy result is available for the combination. See the
-[CLI contract](../cli/mem.md#methylation-alt-projection) and
+[CLI contract](../cli/mem-alt-project.md#methylation-alt-projection) and
 [projected tag semantics](tags.md#tags-after-alt-projection).
 
 ## `--meth-mapq-max-len INT`

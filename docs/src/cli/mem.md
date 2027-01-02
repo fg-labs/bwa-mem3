@@ -306,7 +306,14 @@ warning (emitted once, from the resolved settings, and not at all when a later
 
 #### `--compat=TARGET` — byte-identical output for another aligner
 
-See [`--compat`](mem-compat.md).
+Off by default. With `--compat=bwa-mem2` or `--compat=bwa-mem`, alignment records
+are byte-identical to bwa-mem2 v2.2.1 or bwa 0.7.19 when both runs use the same
+`-t` and `-K`. The `@PG` header line still differs, and records can differ in
+[some cases](mem-compat.md#compat-exceptions). This was measured on the datasets and
+hosts listed in [Equivalence](../whats-different/equivalence.md#byte-identical-output---compat);
+it is not a guarantee for every input and CPU. Neither target can be combined with
+`--fast` or `--meth`. [`mem --compat`](mem-compat.md) lists what each target
+changes, and the options it refuses unless you add `--compat-allow-divergent`.
 
 #### `-R STR` — read group header
 
@@ -678,15 +685,25 @@ postprocessing.
 
 #### `--alt-project MODE` — let ALT haplotypes decide placement
 
-See [ALT projection](mem-alt-project.md).
+Off by default. Lifts alignments to ALT contigs onto the primary assembly through
+the index's `.alt` sidecar, before pairing and MAPQ, so that an ALT match can
+decide where a read is placed. `MODE` is `primary`, which drops the ALT hits it
+cannot lift, or `keep-alt`, which leaves them on their ALT contigs. Not with `-j`,
+and refused under `--compat` unless you add `--compat-allow-divergent`. See
+[ALT projection](mem-alt-project.md) for the output, the lift rules and the
+placement caveats.
 
 #### `--alt-project-exclude-bed FILE` — restrict which `.alt` alignments lift
 
-See [ALT projection](mem-alt-project.md).
+Off by default. With `--alt-project`, skips each `.alt` line whose
+primary-assembly footprint overlaps an interval in the BED file `FILE`. See
+[ALT projection](mem-alt-project.md#--alt-project-exclude-bed-file--restrict-which-alt-alignments-lift).
 
 #### `--alt-project-min-gap INT` — experimental cross-locus ambiguity guard
 
-See [ALT projection](mem-alt-project.md).
+Default 0 (disabled). With `--alt-project`, refuses a lift that does not score more
+than `INT * -A` above every competing hit at a different locus. See
+[ALT projection](mem-alt-project.md#--alt-project-min-gap-int--experimental-cross-locus-ambiguity-guard).
 
 ### Scoring
 
@@ -1284,13 +1301,13 @@ Each value must be in `0..2147483647`.
 Fraction of the maximum alignment score used as the threshold for secondary
 hit reporting with `-h`. Default: 0.80. `FLOAT` must be in `0..FLT_MAX`
 (about `3.4e38`). A value other than 0.80 is refused under
-`--compat=bwa-mem2`, since bwa-mem2 has no `-z` (see `--compat` above).
+`--compat=bwa-mem2`, since bwa-mem2 has no `-z` (see [`--compat`](mem-compat.md)).
 
 #### `-u` — emit XB instead of XA
 
 Outputs `XB` in place of `XA`. `XB` is an extension of `XA` that also carries
 the alignment score and mapping quality for each secondary hit. Refused under
-`--compat=bwa-mem2`, since bwa-mem2 has no `-u` (see `--compat` above).
+`--compat=bwa-mem2`, since bwa-mem2 has no `-u` (see [`--compat`](mem-compat.md)).
 
 ### Speed preset
 
@@ -1458,7 +1475,7 @@ uncapped MAPQ, and is the default (and the only value accepted) for `--meth=taps
 `--meth-scoring neutral`; under `collapsed` the two are the same. Only meaningful with `--meth`.
 With `--alt-project`, repricing uses the source paths before independent
 projection and selection, rather than the regenerated primary alignment; see
-[methylation ALT projection](#methylation-alt-projection).
+[methylation ALT projection](mem-alt-project.md#methylation-alt-projection).
 See [Flags → --meth-mapq](../methylation/flags.md#--meth-mapq-conversion-blindscoring).
 
 #### `--meth-mapq-max-len INT` — read length the conversion-blind MAPQ applies to
@@ -2016,7 +2033,7 @@ exception for fractions: it reads each of its fields as a number and rounds
 the integer ones. `-O`, `-E`, `-L` and `-h` take `INT[,INT]`; like bwa, they
 accept any punctuation character as the separator (`5;10` is `5,10`) except
 `.`, so `2.5` is refused as a fraction rather than run as `2,5`. The ranges
-are given with the options below; `-s`, `-G`, `-N` and `-Q`, which have no
+are given with the options above; `-s`, `-G`, `-N` and `-Q`, which have no
 entry of their own, take an integer in `0..2147483647`, and `-X` a number in
 `0..FLT_MAX` (about `3.4e38`). `--cohort-ramp-ratio` (and
 `BWA_MEM3_COHORT_RAMP_RATIO`) only has to parse: a ratio that is not above 1,

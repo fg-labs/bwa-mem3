@@ -266,7 +266,7 @@ grouping and SE/PE selection, including accepted real mate-rescue discoveries.
 It only lowers MAPQ at the emitted placement. This approximation does not find
 all mirror-free alignments or run independent rescue from shadow anchors. See
 [MAPQ with ALT projection](flags.md#alt-projection-and-conversion-blind-mapq)
-and the [CLI contract](../cli/mem.md#methylation-alt-projection) for effective
+and the [CLI contract](../cli/mem-alt-project.md#methylation-alt-projection) for effective
 policy, length eligibility, ALT-free controls and limits.
 
 `primary` drops unliftable ALT candidates before selection and omits ALT contigs
@@ -320,7 +320,7 @@ rule and its cost.
 
 Ordinary ALT awareness does not lift ALT alignments onto the primary assembly
 or restrict output to primary contigs. For that, opt into
-[`--alt-project keep-alt` or `--alt-project primary`](../cli/mem.md#--alt-project-mode--let-alt-haplotypes-decide-placement);
+[`--alt-project keep-alt` or `--alt-project primary`](../cli/mem-alt-project.md);
 see [ALT projection](#alt-projection). To disable ordinary ALT-aware handling, use
 [`-j`](../cli/mem.md#-j--treat-alt-contigs-as-primary), which treats ALT contigs
 as primary under `--meth` too.
