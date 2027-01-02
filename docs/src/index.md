@@ -1,14 +1,22 @@
 <h1 class="bm3-title"><span class="bm3-base">bwa-mem</span><span class="bm3-num">3</span></h1>
 
-**A faster, more correct, drop-in replacement for `bwa mem` and `bwa-mem2`.**
+**A faster drop-in replacement for `bwa mem` and `bwa-mem2`, with correctness fixes.**
 
-If you align short reads with bwa or bwa-mem2 today, bwa-mem3 will give you
-the same answers — only quicker, with fewer rough edges, and with first-class
-support for things you used to need a wrapper script for.
+If you align short reads with bwa or bwa-mem2 today, your `mem` command line
+works unchanged. By default, bwa-mem3 gives bwa-mem2's alignments plus
+[correctness fixes](whats-different/correctness.md), two extra tags (`MQ:i`,
+`HN:i`) and a longer header. With `--compat=bwa-mem2` or `--compat=bwa-mem`,
+alignment records are byte-identical to bwa-mem2 v2.2.1 or bwa 0.7.19 when both
+runs use the same `-t` and `-K`. The `@PG` header line still differs, and
+records can differ in [some cases](whats-different/equivalence.md#compat-exceptions).
+This was measured on human data: 22.5M records against bwa-mem2 on x86 (AVX2),
+and 323M against bwa on x86 (AVX2, AVX-512) and Arm (NEON).
+[Equivalence](whats-different/equivalence.md#byte-identical-output---compat) lists
+the datasets and hosts.
 
 ## Why bwa-mem3
 
-- **Drop in, go faster.** Same algorithm, same outputs, same flags as
+- **Drop in, go faster.** Same algorithm and same flags as
   bwa-mem2 — but consolidated mapping speedups, a multi-threaded index
   builder, batched header ingestion, and a tuned allocator add up to
   measurable wall-clock wins on real workloads.
@@ -33,10 +41,10 @@ support for things you used to need a wrapper script for.
 ## Get started in 30 seconds
 
 ```bash
-git clone --recursive https://github.com/fg-labs/bwa-mem3
-cd bwa-mem3 && make
-./bwa-mem3 index ref.fa
-./bwa-mem3 mem -t 16 ref.fa R1.fq.gz R2.fq.gz \
+conda install -c bioconda -c conda-forge bwa-mem3 samtools
+bwa-mem3 index ref.fa
+set -o pipefail  # report a failed alignment, not just a failed sort
+bwa-mem3 mem -t 16 ref.fa R1.fq.gz R2.fq.gz \
   | samtools sort -@ 8 -o out.bam
 ```
 
@@ -47,8 +55,8 @@ cd bwa-mem3 && make
 
 ## Where to start
 
-- **[Installation](getting-started/installation.md)** — Build from source
-  (Bioconda is on the way).
+- **[Installation](getting-started/installation.md)** — Install from
+  Bioconda, or build from source.
 - **[Quick start: align paired-end FASTQs](getting-started/quick-align.md)**
   — Two commands to your first alignment.
 - **[Quick start: methylation](getting-started/quick-meth.md)** — The

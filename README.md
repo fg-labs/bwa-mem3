@@ -10,6 +10,28 @@ bwa-mem3 is a short-read aligner derived from [bwa-mem2](https://github.com/bwa-
 carrying correctness fixes, performance improvements, and new features (methylation alignment,
 shared-memory index, mimalloc allocator) maintained by [Fulcrum Genomics](https://fulcrumgenomics.com).
 
+## Quick start
+
+[Install](#install) bwa-mem3, index the reference once, then align and sort with [samtools](https://www.htslib.org):
+
+```bash
+bwa-mem3 index ref.fa
+set -o pipefail  # report a failed alignment, not just a failed sort
+bwa-mem3 mem --bam -t 16 ref.fa R1.fq.gz R2.fq.gz | samtools sort -@ 8 -o out.bam -
+```
+
+`--bam` writes uncompressed BAM, so `samtools sort` does not have to parse SAM text.
+
+For bisulfite or EM-seq reads from directional libraries, build the index with `bwa-mem3 index --meth ref.fa` and add `--meth` to `mem`; see the [methylation quick start](https://bwa-mem3.readthedocs.io/en/latest/getting-started/quick-meth.html). Non-directional and PBAT libraries are not supported, and bwa-mem3 does not detect them.
+
+## Before you switch
+
+By default, bwa-mem3 gives bwa-mem2's alignments plus [correctness fixes](https://bwa-mem3.readthedocs.io/en/latest/whats-different/correctness.html), two extra tags (`MQ:i`, `HN:i`) and a longer header. With `--compat=bwa-mem2` or `--compat=bwa-mem`, alignment records are byte-identical to bwa-mem2 v2.2.1 or bwa 0.7.19 when both runs use the same `-t` and `-K`. The `@PG` header line still differs, and records can differ in [some cases](https://bwa-mem3.readthedocs.io/en/latest/whats-different/equivalence.html#compat-exceptions). This was measured on human data: 22.5M records against bwa-mem2 on x86 (AVX2), and 323M against bwa on x86 (AVX2, AVX-512) and Arm (NEON). [Equivalence](https://bwa-mem3.readthedocs.io/en/latest/whats-different/equivalence.html#byte-identical-output---compat) lists the datasets and hosts.
+
+- **A bwa index must be converted or rebuilt.** Releases after 0.19.0 convert it with `bwa-mem3 convert-index ref.fa`; 0.19.0 and earlier do not have that command, so rebuild the index from the FASTA ([steps](https://bwa-mem3.readthedocs.io/en/latest/getting-started/migrating.html)). A bwa-mem2 index is reused as it is, except with `--meth`, which needs its own index.
+- **`--fast` changes alignments.** It is not record-identical to the default, and most of the reads it places differently have `MAPQ` 0. Read [Three ways to run it](#three-ways-to-run-it--plain---compat---fast) before using it in a production pipeline.
+- **`bwa-mem3 shm` needs huge pages on Linux.** Mount `/dev/shm` with `huge=advise` before staging the index, or alignment uses more CPU than with an index loaded from disk (hg38, 5M read pairs, `-t 16`: +33% on Zen 4 x86-64 AVX-512BW, +26% on Graviton4 arm64 NEON; [commands and measurements](https://bwa-mem3.readthedocs.io/en/latest/cli/shm.html#huge-pages-mount-devshm-with-hugeadvise-or-hugewithin_size)).
+
 ## Performance
 
 Wall-clock speedup of the current release (v0.19.0\*) against `bwa` 0.7.19, `bwa-mem2` v2.2.1, and `minibwa`, on the `wgs-5M` sample. Cells are `stock / --fast`.
@@ -91,9 +113,6 @@ Wall-clock speedup of the current release (v0.19.0\*) against `bwa` 0.7.19, `bwa
 >
 > </details>
 
-> [!WARNING]
-> `--fast` is **not alignment-identical** to the default preset — it trades some sensitivity/specificity at the extremes (repetitive/multi-mapping regions, low-`MAPQ` reads) for the speedup above. See "Three ways to run it" below before switching a production pipeline to it.
-
 ## Three ways to run it — plain, `--compat`, `--fast`
 
 bwa-mem3 has three alignment modes that differ in *what alignments come out*, not just in speed:
@@ -115,11 +134,11 @@ By default bwa-mem3 keeps bwa-mem2's command-line defaults, so it drops into an 
 The recommended way to install bwa-mem3 is via [bioconda](https://bioconda.github.io):
 
 ```sh
-mamba install -c bioconda bwa-mem3
+conda install -c bioconda -c conda-forge bwa-mem3 samtools
 bwa-mem3 version
 ```
 
-Prebuilt packages are available for `linux-64`, `linux-aarch64`, and `osx-arm64`.
+Prebuilt packages are available for `linux-64`, `linux-aarch64`, `osx-64`, and `osx-arm64`.
 
 ### Build from source
 
@@ -135,7 +154,7 @@ See the [installation guide](https://bwa-mem3.readthedocs.io/en/latest/getting-s
 ## Quick links
 
 - [Benchmarks](https://bwa-mem3.readthedocs.io/en/latest/performance/benchmarks.html) — published results for every release, and how they are measured
-- [Shared-memory index](https://bwa-mem3.readthedocs.io/en/latest/cli/shm.html) — `bwa-mem3 shm`; on Linux, mount `/dev/shm` with `huge=advise` before staging, or alignment uses more CPU than a disk load (hg38, 5M read pairs, `-t 16`: +33 % on Zen 4 x86-64 AVX-512BW, +26 % on Graviton4 arm64 NEON; [measurements](https://bwa-mem3.readthedocs.io/en/latest/cli/shm.html#huge-pages-mount-devshm-with-hugeadvise-or-hugewithin_size))
+- [Shared-memory index](https://bwa-mem3.readthedocs.io/en/latest/cli/shm.html) — `bwa-mem3 shm`, which stages the index once for many runs
 - [bwa-mem3-rs](https://github.com/fg-labs/bwa-mem3-rs) — Rust bindings for bwa-mem3
 - [bioconda recipe](https://github.com/bioconda/bioconda-recipes/tree/master/recipes/bwa-mem3) — conda package on bioconda
 - [fgumi](https://github.com/fulcrumgenomics/fgumi) — UMI-aware consensus and deduplication

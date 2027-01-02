@@ -55,19 +55,31 @@ To write elsewhere, add `-p /idx/ref` and align against `/idx/ref`. For methylat
 
 ## Align bisulfite-converted reads
 
+Paired-end, with the default `genomic` (variant-aware) scoring:
+
 ```bash
-# Default: genomic (variant-aware)
+set -o pipefail  # report a failed alignment, not just a failed sort
 bwa-mem3 mem --meth -t 16 ref.fa R1.fq.gz R2.fq.gz \
-  | samtools sort -o out.bam
-samtools index out.bam
+  | samtools sort -o out.bam \
+  && samtools index out.bam
+```
 
-# Opt into bwameth-compatible placement
+Paired-end, with bwameth-compatible placement:
+
+```bash
+set -o pipefail
 bwa-mem3 mem --meth --meth-scoring collapsed -t 16 ref.fa R1.fq.gz R2.fq.gz \
-  | samtools sort -o out.bam
+  | samtools sort -o out.bam \
+  && samtools index out.bam
+```
 
-# Single-end (RRBS etc.): pass one FASTQ. The C→T (R1) projection is used for all reads.
+Single-end (RRBS etc.): pass one FASTQ. The C→T (R1) projection is used for all reads.
+
+```bash
+set -o pipefail
 bwa-mem3 mem --meth -t 16 ref.fa R1.fq.gz \
-  | samtools sort -o out.bam
+  | samtools sort -o out.bam \
+  && samtools index out.bam
 ```
 
 Pass the original-reference output prefix (the FASTA path only when `-p` was omitted). bwa-mem3 finds the `<prefix>.meth.*` seed index

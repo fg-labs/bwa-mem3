@@ -3,9 +3,19 @@
 This page walks through the two-command workflow: index the reference once, then align reads.
 
 > **Switching from `bwa` or `bwa-mem2`?** The command line is unchanged, but
-> convert the index if you're coming from `bwa` v1 (a `bwa-mem2` index is reused
-> as-is), and expect output that is functionally equivalent but **not**
-> byte-identical. See [Coming from bwa or bwa-mem2](migrating.md).
+> convert the index if you're coming from `bwa` v1, or rebuild it with 0.19.0 and
+> earlier, which do not have `convert-index` (a `bwa-mem2` index is reused
+> as-is). By default, bwa-mem3 gives bwa-mem2's alignments plus
+> [correctness fixes](../whats-different/correctness.md), two extra tags (`MQ:i`,
+> `HN:i`) and a longer header. With `--compat=bwa-mem2` or `--compat=bwa-mem`,
+> alignment records are byte-identical to bwa-mem2 v2.2.1 or bwa 0.7.19 when both
+> runs use the same `-t` and `-K`. The `@PG` header line still differs, and
+> records can differ in [some cases](../whats-different/equivalence.md#compat-exceptions).
+> This was measured on human data: 22.5M records against bwa-mem2 on x86 (AVX2),
+> and 323M against bwa on x86 (AVX2, AVX-512) and Arm (NEON).
+> [Equivalence](../whats-different/equivalence.md#byte-identical-output---compat)
+> lists the datasets and hosts, and
+> [Coming from bwa or bwa-mem2](migrating.md) has the migration steps.
 
 ## Index the reference
 
@@ -46,9 +56,10 @@ The default output is SAM on stdout. To write BAM directly, add `--bam`
 BGZF-compressed BAM):
 
 ```bash
+set -o pipefail  # report a failed alignment, not just a failed sort
 bwa-mem3 mem --bam -t 16 ref.fa R1.fq.gz R2.fq.gz \
-  | samtools sort -@ 8 -o out.bam -
-samtools index out.bam
+  | samtools sort -@ 8 -o out.bam - \
+  && samtools index out.bam
 ```
 
 > **Tip — Prefer BAM output in production**
