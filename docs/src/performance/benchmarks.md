@@ -21,9 +21,39 @@ to the suite directly.
   produced, which host each measurement ran on, and which tags each agreement
   check ignores.
 
-The headline speed table in the
-[README](https://github.com/fg-labs/bwa-mem3#performance) comes from the same
-same-host runs.
+## Same-host speed tables
+
+The [headline table](https://github.com/fg-labs/bwa-mem3#performance) and the [Speed by release](https://github.com/fg-labs/bwa-mem3#speed-by-release) tables in the README come from one run per host, in which the new release, every earlier bwa-mem3 release, `bwa`, `bwa-mem2` and `minibwa` align `wgs-5M`. The tables are regenerated at each release.
+
+### Hosts and versions
+
+- Version pins: `bwa` 0.7.19, `bwa-mem2` v2.2.1, `minibwa` commit [`d6d9f87d`](https://github.com/lh3/minibwa) (`minibwa-0.7`).
+- "Arm" is Graviton4 m8g (arm64/NEON, no SMT). "x86" is AMD m8a (x86-64/AVX-512, no SMT).
+- No Arm build of `bwa-mem2` exists, so its cells are blank on Arm.
+- Both hosts are the general-purpose siblings of the c8g and c8a hosts used through v0.12.0: same CPU family, same core count, no SMT, but 4 GiB per vCPU instead of 2, so that every historical build fits in memory. Absolute times are therefore not comparable with versions of the table from before that change, only ratios within one table.
+- The x86 host replaced an earlier Intel c7i one, which ran 16 vCPUs over 8 physical cores under 2-way SMT and so was not a core-for-core match for Graviton's 16 real cores.
+
+### How each run is timed
+
+- Every aligner and release for a given architecture runs interleaved on one fixed on-demand host, so these are same-host comparisons, not medians pooled across separate runs. The value shown is the median wall-clock time: of 5 rounds for v0.13.0 and later, and of 2 rounds for earlier releases and the three other aligners.
+- `vs previous release` is the speedup over the previous release on the same host (`previous wall / this wall`, above 1 is faster), for the default mode and for `--fast`. The first release's predecessor is upstream `bwa-mem2`, which bwa-mem3 succeeds, so v0.2.1's value is its speedup over `bwa-mem2` (blank on Arm, where upstream has no build).
+- `—` means the release predates the comparator or predates `--fast`.
+- Since v0.16.0, every bwa-mem3 release in the tables, old ones included, writes BAM natively (`--bam=0`), while `bwa`, `bwa-mem2` and `minibwa` pipe SAM through `samtools view -u`. Earlier versions of the tables sent every aligner through SAM, so `vs previous release` stayed like-for-like but the comparator ratios are not comparable across that change.
+- Since v0.17.0, every bwa-mem3 release whose Makefile supports link-time optimization (LTO), v0.15.1 onward, is built with it, old ones included. Releases before v0.15.1 predate it and are built without.
+- Every row is measured again at each release, so neither absolute times nor ratios are comparable with earlier versions of the tables.
+
+### The denser suffix-array index
+
+bwa-mem3 v0.13.0 and later are timed with a denser suffix-array index: stride 2 instead of the default stride 8, built with [`bwa-mem3 re-sa -u 1`](../cli/re-sa.md) or staged with [`bwa-mem3 shm -u 1`](../cli/shm.md#-u-int--densify-the-staged-sa-sample-table), both new in v0.13.0. These are the rows marked `*`. Every older release and every other aligner uses the default index. All the starred releases share the index, so the `vs previous release` of each one after v0.13.0 is a like-for-like comparison; v0.13.0's own value also includes the change of index.
+
+The denser index adds about 12 GB on disk and 10 GB of resident memory for hg38 ([measurements](../cli/re-sa.md#performance)).
+
+In the default mode, the one timed here, alignment records are byte-identical on either index by construction, because each added suffix-array sample is computed from the on-disk ones. Only the `@PG` header line differs, since its command line names the index path. This was also measured:
+
+- A full-content `fgumi compare bams` of `wgs-5M` (10,030,558 records) aligned on the stride-2 index against the stride-8 index, v0.13.0 against the output-identical v0.12.0, found 0 differences on both benchmark hosts, Graviton4 m8g (NEON) and AMD m8a (AVX-512).
+- The change that added the index ([#510](https://github.com/fg-labs/bwa-mem3/pull/510)) found 0 differences in a record-by-record comparison of core SAM fields and tags on 5M-pair hg38 WGS and WES slices. That PR does not record the host or SIMD tier.
+
+Under `--compat=bwa-mem2` this does not hold: a denser table can stop a suffix-array walk at a sampled row instead of the sentinel and so change coordinates (see [`--compact-occ`](../cli/mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)).
 
 ## Datasets
 
