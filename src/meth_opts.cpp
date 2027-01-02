@@ -331,109 +331,42 @@ void meth_opts_finalize(mem_opt_t *opt, const meth_cli_t *cli)
 
 void meth_opts_usage_shared(FILE *fp)
 {
-    fprintf(fp, "   --meth[=CHEM] enable inline bwameth-style C→T/G→A read conversion + meth-aware\n");
-    fprintf(fp, "                 record emission (XM:Z/XG:Z/XR:Z). Output is SAM text by default,\n");
-    fprintf(fp, "                 as without --meth; add --bam for BAM. Requires the reference to\n");
-    fprintf(fp, "                 have been built with `bwa-mem3 index --meth` (emits the original\n");
-    fprintf(fp, "                 index plus a ref.fa.meth.* converted seed index).\n");
-    fprintf(fp, "                 Supports directional libraries only:\n");
-    fprintf(fp, "                 R1/SE: C->T; R2: G->A are input conversion hypotheses,\n");
-    fprintf(fp, "                 not fixed genomic mapping strands; either may map to either strand.\n");
-    fprintf(fp, "                 The chemistry neither infers nor changes library orientation.\n");
-    fprintf(fp, "                 PBAT-style opposite-orientation and non-directional libraries\n");
-    fprintf(fp, "                 are unsupported; verify the library protocol before alignment.\n");
-    fprintf(fp, "                 CHEM selects the chemistry and thus the XM:Z call polarity:\n");
-    fprintf(fp, "                   emseq  bisulfite/EM-seq, UNmethylated C converts [default]\n");
-    fprintf(fp, "                          (aliases: em-seq, bisulfite)\n");
-    fprintf(fp, "                   taps   TET-assisted pyridine borane, METHYLATED C converts;\n");
-    fprintf(fp, "                          also defaults --meth-scoring to neutral\n");
-    fprintf(fp, "                   5base  Illumina 5-base, METHYLATED C (5mC) converts; same\n");
-    fprintf(fp, "                          aligner semantics as taps (alias: 5-base)\n");
-    fprintf(fp, "                 NOTE: use --meth=taps (with '='), not --meth taps. Running TAPS\n");
-    fprintf(fp, "                 or 5-base data without =taps or =5base inverts every\n");
-    fprintf(fp, "                 methylation call.\n");
+    /* The library contract, for the whole group; test/help_prescan_test.sh checks it. */
+    fprintf(fp, "   Supports directional libraries only: R1/SE: C->T; R2: G->A are input conversion\n");
+    fprintf(fp, "   hypotheses, not fixed genomic mapping strands; either may map to either strand.\n");
+    fprintf(fp, "   The chemistry neither infers nor changes library orientation. PBAT-style\n");
+    fprintf(fp, "   opposite-orientation and non-directional libraries are unsupported.\n");
+    fprintf(fp, "   --meth[=CHEM] align bisulfite/EM-seq (emseq, default), TAPS (taps) or 5-base (5base) reads; needs\n");
+    fprintf(fp, "                 an `index --meth` index. Without =taps or =5base, TAPS/5-base calls are inverted\n");
     fprintf(fp, "   --meth-context all|cpg\n");
-    fprintf(fp, "                 where a conversion is free. all (default): at every C, as the\n");
-    fprintf(fp, "                 chemistry converts it. cpg: only at a CpG, so a C->T at a\n");
-    fprintf(fp, "                 non-CpG C scores as a mismatch. Needs --meth=taps or --meth=5base\n");
-    fprintf(fp, "                 (EM-seq/bisulfite convert every unmethylated C) and a --meth-scoring\n");
-    fprintf(fp, "                 other than collapsed.\n");
+    fprintf(fp, "                 where a conversion is free: at every C (all, default) or only at a CpG (cpg, which\n");
+    fprintf(fp, "                 needs --meth=taps or --meth=5base and a --meth-scoring other than collapsed)\n");
     fprintf(fp, "   --meth-scoring collapsed|genomic|neutral\n");
-    fprintf(fp, "                 scoring mode. Default depends on chemistry: genomic for\n");
-    fprintf(fp, "                 --meth/--meth=emseq, neutral for --meth=taps|5base (their\n");
-    fprintf(fp, "                 conversions are sparse, so a full-match reward costs\n");
-    fprintf(fp, "                 specificity).\n");
-    fprintf(fp, "                 collapsed: C/T (and G/A) interchangeable, bwameth-compatible\n");
-    fprintf(fp, "                 placement (sets -B 2). Opt-in.\n");
-    fprintf(fp, "                 genomic: free only the conversion direction, scored as a full\n");
-    fprintf(fp, "                 match, keep variants as mismatches (variant-aware: variants\n");
-    fprintf(fp, "                 outside the conversion direction counted in NM; -B 4).\n");
-    fprintf(fp, "                 neutral: free only the conversion direction but score it 0\n");
-    fprintf(fp, "                 (tolerated, not rewarded); best for TAPS (variant-aware:\n");
-    fprintf(fp, "                 variants counted in NM as in genomic; -B 4). Not for\n");
-    fprintf(fp, "                 em-seq: its dense conversions cost short reads their\n");
-    fprintf(fp, "                 placement (a warning is printed).\n");
-    fprintf(fp, "                 In genomic/neutral a real variant in the conversion direction\n");
-    fprintf(fp, "                 itself (C->T at a reference C) is indistinguishable from a\n");
-    fprintf(fp, "                 conversion and is not counted in NM; under --meth-context cpg\n");
-    fprintf(fp, "                 only at a CpG (a C->T at any other C counts).\n");
+    fprintf(fp, "                 collapsed: C/T and G/A match, -B 2; genomic: only conversions match, -B 4; neutral:\n");
+    fprintf(fp, "                 conversions score 0, -B 4, not for em-seq [genomic; neutral for taps/5base]\n");
     fprintf(fp, "   --meth-tags SPEC\n");
-    fprintf(fp, "                 which Bismark tags to emit: 'all' (default), 'none', a\n");
-    fprintf(fp, "                 comma-separated list (XR,XG), or ^-prefixed exclusions (^XM).\n");
-    fprintf(fp, "                 Comma-separated, NOT space-separated (a second word becomes\n");
-    fprintf(fp, "                 the reference). An exclusion may be written ^XM or -XM; prefer\n");
-    fprintf(fp, "                 -XM in scripts (bare ^ is a negated glob in zsh EXTENDED_GLOB).\n");
-    fprintf(fp, "                 Unselected tags are not computed. XM:Z is a read-length string\n");
-    fprintf(fp, "                 and dominates the BAM's aux payload; '^XM' drops it for callers\n");
-    fprintf(fp, "                 that recompute calls from the reference and the read.\n");
-    fprintf(fp, "                 Keep XM for Bismark-family tools (bismark_methylation_extractor)\n");
-    fprintf(fp, "                 and other callers that read the per-base calls from XM:Z.\n");
+    fprintf(fp, "                 Bismark tags to write: all (default), none, a comma-separated list (XR,XG) or\n");
+    fprintf(fp, "                 exclusions (^XM or -XM). Bismark-family tools need XM\n");
 }
 
 void meth_opts_usage_mapq(FILE *fp)
 {
     fprintf(fp, "   --meth-mapq conversion-blind|scoring\n");
-    fprintf(fp, "                 how MAPQ is computed. conversion-blind (default for em-seq with\n");
-    fprintf(fp, "                 genomic scoring): MAPQ is capped at an estimate of what the same\n");
-    fprintf(fp, "                 scoring gives with C/T (and G/A) interchangeable, at the same\n");
-    fprintf(fp, "                 penalties (the alignments found, repriced on their gap\n");
-    fprintf(fp, "                 placement); the record's placement, CIGAR and other tags are\n");
-    fprintf(fp, "                 unchanged, but for the MAPQ that MQ:i and SA:Z repeat; when\n");
-    fprintf(fp, "                 the cap lowers MAPQ the original is kept in YQ:i. Without it a\n");
-    fprintf(fp, "                 retained (methylated) C makes a short read look unique, so\n");
-    fprintf(fp, "                 filtering on MAPQ inflates CpG methylation. scoring: MAPQ\n");
-    fprintf(fp, "                 follows --meth-scoring; the default for collapsed (where the\n");
-    fprintf(fp, "                 two agree) and for taps/5base and neutral (which refuse\n");
-    fprintf(fp, "                 conversion-blind).\n");
+    fprintf(fp, "                 conversion-blind: cap MAPQ as if C/T and G/A matched (not for taps/5base/neutral);\n");
+    fprintf(fp, "                 scoring: no cap [conversion-blind for em-seq with genomic scoring, else scoring]\n");
     fprintf(fp, "   --meth-mapq-max-len INT\n");
-    fprintf(fp, "                 conversion-blind caps only reads of at most INT bases (a pair:\n");
-    fprintf(fp, "                 both ends, when either end is); longer reads keep the scoring\n");
-    fprintf(fp, "                 MAPQ, trading a small bias in repeats for less CPU. 0: every\n");
-    fprintf(fp, "                 length [0]\n");
+    fprintf(fp, "                 conversion-blind caps only reads of at most INT bases, or both ends of a pair if\n");
+    fprintf(fp, "                 either end is (0 = every length) [0]\n");
 }
 
 void meth_opts_usage_mem_only(FILE *fp)
 {
     fprintf(fp, "   --meth-seed-prune[=spec30|baseline|off]\n");
-    fprintf(fp, "                 prune the 3-letter alphabet's short, repetitive spurious SMEMs\n");
-    fprintf(fp, "                 before SA resolution: ~30%% faster --meth at ~0 accuracy cost\n");
-    fprintf(fp, "                 vs truth (measured WGS/WES/em-seq, mapq>=20 accuracy identical).\n");
-    fprintf(fp, "                 ON by default under --meth (spec30) -- --meth is bwa-mem3-native,\n");
-    fprintf(fp, "                 so there is no upstream reference output to preserve. spec30:\n");
-    fprintf(fp, "                 per-read two-regime rule; baseline: drop len<25 & SA-count>1;\n");
-    fprintf(fp, "                 off: restore the un-pruned seeding (byte-identical). NOT\n");
-    fprintf(fp, "                 byte-identical vs off. Env BWAMEM3_METH_SEED_PRUNE (off|spec30|\n");
-    fprintf(fp, "                 baseline) overrides this flag for A/B testing. On an index with\n");
-    fprintf(fp, "                 a .alt, a read the prune leaves with an ALT hit that no equal or\n");
-    fprintf(fp, "                 better primary-assembly hit overlaps (by at least half, by\n");
-    fprintf(fp, "                 default, of the shorter hit on the read) is aligned again\n");
-    fprintf(fp, "                 without the prune, with its mate, so the prune cannot hide the\n");
-    fprintf(fp, "                 primary-assembly hit of a read from an ALT copy (also under -j;\n");
-    fprintf(fp, "                 BWAMEM3_METH_PRUNE_ALT_REALIGN=off or 0 turns this off).\n");
+    fprintf(fp, "                 drop short repetitive seeds, for speed; NOT byte-identical to off. spec30: per-read\n");
+    fprintf(fp, "                 rule; baseline: drop len<25 & SA-count>1; off: no prune [spec30]\n");
     fprintf(fp, "   --set-as-failed f|r\n");
     fprintf(fp, "                 flag alignments to the matching strand ('f' or 'r') as QC-fail (0x200)\n");
     fprintf(fp, "   --chimera-qc\n");
-    fprintf(fp, "                 enable the bwameth.py-style longest-match <44%% chimera heuristic\n");
-    fprintf(fp, "                 (sets 0x200, clears 0x2, caps MAPQ at 1). Off by default; not in Bismark.\n");
-    fprintf(fp, "                 It neither detects orientation nor enables PBAT/non-directional support.\n");
+    fprintf(fp, "                 QC-fail (0x200, no 0x2, MAPQ <=1) reads whose longest match is <44%% of the read.\n");
+    fprintf(fp, "                 It neither detects orientation nor enables PBAT/non-directional support [off]\n");
 }
