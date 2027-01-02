@@ -173,6 +173,10 @@ depend on **exact record identity** (e.g. re-validating against a default-mode g
 **`MAPQ` calibration in repetitive regions**, or **which repeat copy is reported** (some
 depth-, CNV-, or repeat-aware analyses).
 
+**Split reads.** `--fast` reports fewer supplementary alignments than the default mode, because it
+drops weaker candidate chains before extending them. If your analysis depends on split reads, such
+as calling translocations, compare it with the default mode on your own data first.
+
 ## Which mode should I use?
 
 - **Migrating an existing bwa/bwa-mem2 pipeline, or validating against one** → **plain**, and
