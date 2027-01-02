@@ -1,0 +1,61 @@
+name: PR title
+
+# Checks the title that will become a changelog entry; the rules are in
+# .github/scripts/pr-title.sh. This is a workflow of its own, not a ci.yml job,
+# because it has to run again when a title is edited, and ci.yml must not run on
+# `edited` (see the note at the top of that file).
+#
+# ENFORCE is "0" while the rules are on trial: a bad title gives a warning and
+# the check still passes. Set it to "1" to make a bad title fail the check.
+# Before making the check required, also run it on merge_group, or the merge
+# queue would wait for a check that never reports.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+# Only the newest title matters, so a new run cancels the one in progress.
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read       # actions/checkout
+  pull-requests: read  # read the title and the commit list
+
+jobs:
+  pr-title:
+    name: PR title becomes a readable changelog entry
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # The title is read from the API, not from the event, so that re-running
+      # an old run checks today's title. It is untrusted text, so it only ever
+      # reaches the shell as data.
+      - name: Check the title
+        env:
+          ENFORCE: "0"
+          GH_TOKEN: ${{ github.token }}
+          PR: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+        run: |
+          title="$(gh api "$PR" --jq .title)"
+          commits="$(gh api "$PR" --jq .commits)"
+          titles=("$title")
+          # GitHub titles the squash commit of a one-commit PR after the commit.
+          if [[ "$commits" == 1 ]]; then
+            subject="$(gh api "$PR/commits" --jq '.[0].commit.message | split("\n")[0]')"
+            if [[ "$subject" != "$title" ]]; then
+              titles+=("$subject")
+            fi
+          fi
+          rc=0
+          bash .github/scripts/pr-title.sh "${titles[@]}" || rc=$?
+          if [[ "$rc" == 1 && "$ENFORCE" == 0 ]]; then
+            echo "::warning title=PR title::The title breaks a rule in contributing.md; see this job's log."
+            exit 0
+          fi
+          exit "$rc"

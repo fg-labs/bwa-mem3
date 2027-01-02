@@ -541,7 +541,14 @@ reviews:
         the component touched (e.g. kswv, bandedSWA, meth, shm, index, seeding)
         rather than a generic phrase like "improvements" or "updates". It must
         not contain an internal tool name, bucket name, host name, or local
-        filesystem path — this repository is public.
+        filesystem path — this repository is public. The title becomes the
+        CHANGELOG.md entry, so for feat, fix and perf judge it as someone who
+        runs bwa-mem3 and has never read the source: it must say what changes
+        for them, naming the flag, output or input affected and the effect.
+        Warn when a feat, fix or perf title only describes the implementation
+        (e.g. "fix(kswv): correct lane padding"), and suggest a title that
+        states the effect. If users would notice nothing, suggest refactor,
+        test, build or ci instead.
     description:
       mode: "warning"
     # No docstring convention in this codebase; the check would be pure noise.
