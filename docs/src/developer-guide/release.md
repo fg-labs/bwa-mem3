@@ -286,6 +286,11 @@ After the release PR is merged and the GitHub release is published:
   - `developer-guide/launcher.md`, `performance/overview.md`, and
     `methylation/tags.md` all render with their mermaid diagrams and
     tables intact (these are the most diagram-heavy pages).
+- Regenerate the README's `FG-PERF` blocks from the release's same-host
+  benchmark run and open a `docs(readme): update performance tables for vX.Y.Z`
+  PR (see [Benchmarks](../performance/benchmarks.md#same-host-speed-tables)).
+  Every row changes, not just the new one.
+  Update the speed bullet on the docs home page (`docs/src/index.md`) to match.
 - Pull the tag in a clean clone and verify `bwa-mem3 version`
   reports the bare version string (no `-<sha>` dev suffix):
 
