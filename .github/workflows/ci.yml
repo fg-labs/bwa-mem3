@@ -521,6 +521,11 @@ jobs:
           done
           bash test/regression/ci_depth_selftest.sh
 
+      # The title check has its own workflow (pr-title.yml); its rules are
+      # tested here, in a required check, because that one is not required.
+      - name: PR title rules still hold
+        run: bash test/regression/pr_title_selftest.sh
+
   # Same shape again. Separate so the failure reads as "the regression README
   # went stale" rather than as a finding about src/.
   readme-contract-lint:

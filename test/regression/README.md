@@ -29,8 +29,8 @@ canonical row; and the `ndebug_gate_lint*`, `simd_aligned_load_lint*`, `debug_ma
 `readme_contract_lint*`, `rescue_docs_lint*` and `release_split_lint*` pairs need no binary at all and
 run from `ndebug-gate-lint`, `simd-aligned-load-lint`, `debug-macro-flag-lint`, `calloc-interpose-flag-lint`,
 `exit-safe-mutex-lint`, `shell-lint`, `regression-coverage-lint`, `readme-contract-lint`,
-`rescue-docs-lint` and `release-split-lint` respectively; `ci_depth_selftest.sh`, which needs no binary
-either, runs from `regression-coverage-lint`, a required check. Each script:
+`rescue-docs-lint` and `release-split-lint` respectively; `ci_depth_selftest.sh` and `pr_title_selftest.sh`,
+which need no binary either, run from `regression-coverage-lint`, a required check. Each script:
 
 - is self-contained (set -euo pipefail; explicit input contract — env vars for
   every script but the source-only lints, which instead take an optional
@@ -186,6 +186,7 @@ parity or byte-identity, so nothing here scopes them.)
 | `calloc_interpose_flag_lint.sh` | every `test/` source that defines its own `calloc` is compiled with `$(CALLOC_INTERPOSE_CXXFLAGS)`, so GCC cannot fold its malloc + memset into a call to itself | "Calloc-defining tests pass CALLOC_INTERPOSE_CXXFLAGS" |
 | `calloc_interpose_flag_lint_selftest.sh` | the lint above still rejects a calloc-defining test built without the flag, so its `PASS` means something | "Calloc flag lint still detects a missing flag" |
 | `ci_depth_selftest.sh`       | the CI depth script in `.github/scripts/` still picks the right depth for a pull-request-style merge commit: `full` for an `ext/sse2neon` gitlink bump (also when `.gitmodules` sets `ignore = all`), for `src/bwa_sparse_buf.h`, `src/bwa_sparse_buf.cpp` and `common.mk`, `light` for a `src/bwa.cpp` control, and `full` for `merge_group` and for a single-parent HEAD; each case also pins the line the script prints for the branch it exercises (the matched path, or the reason), since the script also answers `full` when it cannot tell. Also evaluates every `ci.yml` job's `if:` for each kind of run (push, merge queue, pull request, release PR, stacked PR, fork) and checks which jobs it skips and that every required check still reports, except the three build rows a stacked PR leaves unreported so that it cannot merge on a trimmed run; that the `pull_request` triggers have the expected base filters and no extra activity types; that `release-pr-rows` lists the build matrices' rows; that `pgo-check` runs on a release merge group; and that only pull request runs share a concurrency group or are cancelled. Fails on a job written in a form it cannot read. Needs only git and python3 (`SKIP:` without either) | "CI depth script and job conditions still hold" |
+| `pr_title_selftest.sh`       | the pull request title check in `.github/scripts/` still rejects a title with no accepted type, one over 90 characters (characters, not bytes) and one that says nothing ("fix: updates"), each for the right reason, and still accepts good titles, a 90-character one included; and the types it accepts are the ones `release-please-config.json` has a changelog section for. Needs only python3 (`SKIP:` without it) | "PR title rules still hold" |
 | `exit_safe_mutex_lint.sh`    | every `std::mutex` or `std::condition_variable` (or a recursive, timed or shared kin) held by value in `src/`, or by an owner (a smart pointer, a container, a factory such as `std::make_unique`), is marked `not static` in a comment on its line; pointers, references, `new` and locks of one need no mark, though a pointer or reference must be the only thing its line declares (`std::mutex *p, m;` fails). The lint does not work out storage from the source, so it fails on any unmarked use it does not know (a `find` that cannot list every source fails it too). `exit()` destroys a static one while other threads may still lock it, and libc++ aborts that lock (exit 134, [#991](https://github.com/fg-labs/bwa-mem3/pull/991)), which no Linux run shows; the safe form is never destroyed: `static std::mutex &g_mtx() { static std::mutex *m = new std::mutex; return *m; }` | "Mutexes with static storage in src/ are never destroyed" |
 | `exit_safe_mutex_lint_selftest.sh` | the lint above still flags each type by value, static or not, each kind of owner, an alias, a value declared after a pointer, and a mark on another line or outside a comment; accepts the never-destroyed idiom, pointers, references, locks, marked locals and members, and comments; and exits 1 on a tree with no sources, so its `PASS` means something | "Static mutex lint still detects a by-value static" |
 | `shell_lint.sh`              | every tracked `*.sh` is shellcheck-clean and shfmt-formatted           | "Tracked shell scripts are shellcheck-clean and shfmt-formatted" |
@@ -249,6 +250,10 @@ the CI depth script in `.github/scripts/` picks for each, then checks this
 repository's workflows: job conditions, triggers, the release PR's rows,
 `pgo-check` and concurrency groups. It takes an optional path to the depth script the first part
 checks (default: this repository's) and builds and indexes nothing.
+
+`pr_title_selftest.sh` runs the title check in `.github/scripts/` on good and bad
+titles. It takes an optional path to that script (default: this repository's),
+needs python3, and builds and indexes nothing.
 
 `meth_oracle.sh` is another env-free script that is not a lint, and it takes no
 argument either. It wraps the `--meth` harness under `test/meth/`, whose inputs

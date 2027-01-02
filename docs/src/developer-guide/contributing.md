@@ -23,7 +23,18 @@ bwa-mem3 follows [Conventional Commits](https://www.conventionalcommits.org/) (`
 | `refactor:` | Restructuring without behaviour change |
 | `chore:` | Maintenance (dependency bumps, version pins) |
 
-The subject line is lowercase after the prefix, imperative mood, no trailing period. Keep it under 72 characters. Body lines wrap at 100 characters.
+`build:` and `style:` are accepted too.
+
+The subject line is lowercase after the prefix, imperative mood, no trailing period, and the whole line is at most 90 characters. Body lines wrap at 100 characters.
+
+### Write the title for the changelog
+
+release-please copies the title of each `feat:`, `fix:`, `perf:`, `refactor:` and `docs:` commit into `CHANGELOG.md` and the release notes, where users read it without the PR beside it.
+
+- **`feat:`, `fix:` and `perf:` say what changes for the user.** Name the flag, output or input, and the effect: ``fix(mem): keep a tab in the `-R` read group``, not `fix(mem): correct escape handling`.
+- **Work users would not notice** uses `refactor:`, `test:`, `build:` or `ci:`, even when it was hard.
+
+CI checks the type, the length, and that the title is not just words like "updates" or "fix bugs" (`.github/scripts/pr-title.sh`). For now it only warns. CodeRabbit warns when a user would not understand the title. The merge queue squashes every PR: with one commit, the squash commit takes that commit's title, and with more it takes the PR title, so keep the two the same when there is one commit.
 
 Backtick code literals in the subject: command-line flags (`--meth`, `-R`), SAM header records and tag keys (`@HD`, `@SQ`, `@RG`, `@CO`, `@PG`, `M5`, `UR`), and function, type, and file names. release-please carries the subject text into the `CHANGELOG.md` entry and the GitHub release body: it drops the type prefix, renders any scope in bold and the trailing PR number as a link, and appends a commit link, but reproduces the rest of the subject as written. Both render as Markdown, so the subject is the only cheap place to get that rendering right — correcting it later costs a changelog edit plus one edit per published release body. The body is out of scope for this rule: release-please never copies it, and GitHub shows a commit message as plain monospace text, so a backtick there is displayed literally rather than opening a code span. Backticking body literals anyway is harmless — the example below does it — it just buys no rendering.
 
@@ -70,15 +81,10 @@ release-please then emits a `⚠ BREAKING CHANGES` section automatically. While 
 
 > **Note — Squash merges**
 >
-> The project [squash-merges single-commit PRs and rebase-merges multi-commit
-> PRs with a clean history](branches.md). For a **squash-merged** PR,
-> release-please reads only the squash-merge commit subject (which defaults to
-> the PR title), **not** the individual commit bodies — so put the `!` /
-> `BREAKING CHANGE:` marker on the PR title or the squash commit message itself,
-> because a marker buried in a sub-commit body is discarded at squash time. A
-> **rebase-merged** PR keeps its individual commits, so a marker in any sub-commit
-> message is preserved and detected; even so, prefer putting it on the PR title
-> as well so the convention is uniform regardless of how the PR is merged.
+> The merge queue [squashes every PR](branches.md#pr-policy) into one commit.
+> Put the `!` on the title that commit will take: the commit's own subject for a
+> one-commit PR, otherwise the PR title. Do not rely on a `BREAKING CHANGE:`
+> footer in one commit of a multi-commit PR, because it can be lost in the squash.
 
 ## Pull request workflow
 

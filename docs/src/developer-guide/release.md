@@ -175,6 +175,13 @@ release PR** (merging it is what tags and publishes the release — see
       [Flagging breaking changes](contributing.md#flagging-breaking-changes)).
       `NEWS.md` is **not** updated — it is frozen at 0.2.0; 0.3.0 and
       later live only in `CHANGELOG.md` and the GitHub Releases page.
+- [ ] Every new entry in the release PR's `CHANGELOG.md` section makes sense to
+      someone who has not read the PR (see
+      [Write the title for the changelog](contributing.md#write-the-title-for-the-changelog)).
+      To fix an unclear one before merging the release PR, add the corrected
+      title to the merged PR's body, on a line between `BEGIN_COMMIT_OVERRIDE`
+      and `END_COMMIT_OVERRIDE`; release-please rewrites the entry the next
+      time it runs.
 - [ ] `docs/src/reference/pr-catalog.md` records any change landed since the
       previous tag that was proposed back to an upstream project (bwa-mem2 or
       Heng Li's `lh3/bwa`), or whose upstream disposition changed; fork-only
