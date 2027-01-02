@@ -10,7 +10,7 @@ Keeping those two straight is the whole point of this page.
 
 | mode | where reads align (records) | AUX tags | header |
 |---|---|---|---|
-| **plain** (default) | bwa-mem3's best judgment: bwa-mem2's alignments **plus bonafide correctness fixes** | adds `MQ:i`, `HN:i` | default `@HD`, `@PG:bwa-mem3`, `@SQ` enriched from a `.hdr`/`.dict` sidecar |
+| **plain** (default) | bwa-mem3's best judgment: bwa-mem2's alignments **plus correctness fixes** | adds `MQ:i`, `HN:i` | default `@HD`, `@PG:bwa-mem3`, `@SQ` enriched from a `.hdr`/`.dict` sidecar |
 | **`--compat=bwa-mem2`** | reproduces **bwa-mem2 v2.2.1**'s alignment records | `MQ`/`HN` suppressed | matches bwa-mem2 v2.2.1 except `@PG` (still `bwa-mem3`) |
 | **`--compat=bwa-mem`** | reproduces **bwa 0.7.19**'s alignment records — *including its divergences from bwa-mem2* | `HN` suppressed, `MQ` kept | matches bwa 0.7.19 except `@PG` (still `bwa-mem3`) |
 | **`--fast`** | perf-driven — reshuffles the low-confidence tail (details below) | bwa-mem3 tags | bwa-mem3 header |
@@ -37,7 +37,7 @@ alignment kernels' lanes can differ too, as can mate rescue at an effective `-B 
 ## 1. Plain (default) — a drop-in that fixes real bugs
 
 With no flags, bwa-mem3 emits its own best output: bwa-mem2's alignments plus a set of
-**bonafide correctness fixes** (SIMD scoring convergence, deterministic tie resolution, crash and
+**correctness fixes** (SIMD scoring convergence, deterministic tie resolution, crash and
 undefined-behavior fixes, and the two records where bwa-mem2's port diverges from bwa —
 [#310](https://github.com/fg-labs/bwa-mem3/issues/310) and
 [#469](https://github.com/fg-labs/bwa-mem3/pull/469)), plus two additive tags (`MQ:i`, `HN:i`) and an enriched header. The
@@ -107,7 +107,7 @@ Three things to know:
   GRCh38's, is read as before; one cut off inside its first QNAME is read as bare names (see
   [Equivalence → Methylation ALT projection](equivalence.md#methylation-alt-projection)).
 
-See [`mem` → `--compat`](../cli/mem.md#--compattarget--byte-identical-output-for-another-aligner)
+See [`mem` → `--compat`](../cli/mem-compat.md)
 for the per-target field table and
 [Equivalence → Byte-identical output](equivalence.md#byte-identical-output---compat) for the
 validation totals.

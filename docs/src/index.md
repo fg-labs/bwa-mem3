@@ -16,10 +16,12 @@ the datasets and hosts.
 
 ## Why bwa-mem3
 
-- **Drop in, go faster.** Same algorithm and same flags as
-  bwa-mem2 — but consolidated mapping speedups, a multi-threaded index
-  builder, batched header ingestion, and a tuned allocator add up to
-  measurable wall-clock wins on real workloads.
+- **Drop in, go faster.** Same algorithm and same flags as bwa-mem2. On 5M
+  whole-genome read pairs at 16 threads on x86 (AWS m8a, AVX-512), v0.19.0 is
+  7.0x faster than bwa-mem2 v2.2.1 and 14.8x faster than bwa 0.7.19, or 11.2x
+  and 23.6x with `--fast`, which changes some alignments. bwa-mem3 was timed on a
+  [denser suffix-array index](cli/re-sa.md), which adds about 12 GB on disk and
+  10 GB of memory for hg38, and the others on their default indexes. See [Benchmarks](performance/benchmarks.md).
 - **Methylation in one binary.** A `--meth` flag adds native bisulfite/EM-seq
   alignment: variant-aware scoring by default (`--meth-scoring genomic`, or
   `neutral` — the TAPS default — which tolerates a conversion without rewarding
@@ -61,8 +63,8 @@ bwa-mem3 mem -t 16 ref.fa R1.fq.gz R2.fq.gz \
   — Two commands to your first alignment.
 - **[Quick start: methylation](getting-started/quick-meth.md)** — The
   one-binary `bwameth.py` replacement, in two commands.
-- **[Best Practices](best-practices/build.md)** — The five things that
-  actually move the needle for production runs.
+- **[Best Practices](best-practices/build.md)** — Build, output
+  format and deployment settings for production runs.
 - **[Running in low memory](low-memory.md)** — What to set when a run or an
   index build must fit a memory limit.
 - **[What's different from bwa-mem2](whats-different/overview.md)** —

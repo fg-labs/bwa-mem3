@@ -116,7 +116,7 @@ source ALT alignment; that record retains `XR` but no mapped-only `NM`, `MD`,
 `XG` or `XM`. `XL` and `OA` come after `RG`, `SA` and `pa`, as they do without
 `--meth`. In `primary` mode `XL`/`OA` may name omitted ALT contigs as
 provenance, while RNAME, RNEXT, `SA` and `XA`/`XB` cannot. See
-[ALT projection output](../cli/mem.md#alt-projection-output) and
+[ALT projection output](../cli/mem-alt-project.md#alt-projection-output) and
 [conversion-blind confidence](flags.md#alt-projection-and-conversion-blind-mapq).
 
 ## Computation
